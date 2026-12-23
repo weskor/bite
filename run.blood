@@ -182,7 +182,8 @@ priv fn apply_event(mut p: Picker, mut k: Look, mut v: Preview, preview_rows: u6
             else if kind == terminal.MOUSE_SCROLL_DOWN { p.step(-(k.up_step() * 3)); .Redraw }
             else { .Stay }
         },
-        terminal.Event.Background { light, .. } => { k.light = light; .Redraw },
+        terminal.Event.Background { light, rgb } => { k.light = light; if rgb is .Some(c) { k.ground = .Some(c) }; .Redraw },
+        terminal.Event.Foreground { rgb } => { k.body = .Some(rgb); .Redraw },
         terminal.Event.Resize { .. } => .Redraw,
         _ => .Stay,
     }
@@ -208,7 +209,7 @@ pub fn run_picker(mut p: Picker, mut k: Look, mut v: Preview, height: Height, pr
     let wch: terminal.WakeChannel = terminal.WakeChannel.open()
     let ws: terminal.Winsize = host.size()
     let caps: terminal.Caps = terminal.caps_from_env()
-    k.mono = caps.color == terminal.ColorDepth.Mono
+    k.mono = k.mono || caps.color == terminal.ColorDepth.Mono
     let cfg: tui.RunConfig = tui.RunConfig { alt_screen: inline == 0, inline_rows: inline.to_u16(), mouse: false }
     let rt: tui.Runtime<u8> = tui.Runtime.new<u8>(ws.ws_col, ws.ws_row, ui.tokens.Theme.Dark, caps, cfg)
     rt.note_host_size(ws)

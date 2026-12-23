@@ -275,8 +275,8 @@ pub fn split(w: u64, h: u64, v: Preview) -> Split {
     }
 }
 
-/// Draws the visible lines, cut at the edge, and the position when there is more to see.
-pub fn paint_preview(mut g: terminal.Grid, a: Area, v: Preview, faint: terminal.Style) {
+/// Draws the visible lines, cut at the edge.
+pub fn paint_preview(mut g: terminal.Grid, a: Area, v: Preview) {
     let n: u64 = v.count()
     let y: u64 = 0
     while y < a.h && v.scroll + y < n {
@@ -285,9 +285,35 @@ pub fn paint_preview(mut g: terminal.Grid, a: Area, v: Preview, faint: terminal.
         paint_styled(mut g, a.x, a.y + y, a.w, b, l.style)
         y += 1
     }
-    let mark: str = if v.running && (v.waiting || n == 0) { "…" } else if n > a.h || v.scroll > 0 { "${v.scroll + 1}/$n" } else { "" }
-    let mw: u64 = mark.str_width()
-    if mw > 0 && mw + 2 < a.w { let _ = terminal.put_str(mut g, a.x + a.w - mw, a.y, mark, terminal.Style { fg: faint.fg, bg: faint.bg, attr: terminal.attr_with(faint.attr, terminal.ATTR_REVERSE) }) }
+}
+
+/// Where the scroll thumb starts and how long it is on a track of `len` cells, for `n` lines
+/// shown `page` at a time from `top`; `None` when everything fits.
+pub fn thumb(len: u64, n: u64, page: u64, top: u64) -> Option<(u64, u64)> {
+    if len == 0 || (n <= page && top == 0) { return .None }
+    let size: u64 = std.num.clamp(len * page / n, 1, len)
+    let far: u64 = if n > page { n - page } else { 1 }
+    .Some(((len - size) * std.num.min(top, far) / far, size))
+}
+
+/// The line between list and preview, which also says where the preview is scrolled to: a thumb
+/// on an upright rule, the line numbers on a level one. An ellipsis means still running.
+priv fn paint_rule(mut g: terminal.Grid, r: Area, page: u64, v: Preview, ink: Inks) {
+    let n: u64 = v.count()
+    let busy: bool = v.running && (v.waiting || n == 0)
+    if r.w > 1 {
+        terminal.hline(mut g, r.x, r.y, r.w, terminal.Border.Single, ink.border)
+        let mark: str = if busy { " … " } else if n > page || v.scroll > 0 { " ${v.scroll + 1}/$n " } else { "" }
+        let mw: u64 = mark.str_width()
+        if mw > 0 && mw + 2 < r.w { let _ = terminal.put_str(mut g, r.x + r.w - mw - 1, r.y, mark, ink.info) }
+        return
+    }
+    terminal.vline(mut g, r.x, r.y, r.h, terminal.Border.Single, ink.border)
+    if busy { let _ = terminal.put_str(mut g, r.x, r.y, "…", ink.info); return }
+    if thumb(r.h, n, page, v.scroll) is .Some(t) {
+        let (at, size) = t
+        for i in at..at + size { let _ = terminal.put_str(mut g, r.x, r.y + i, "┃", ink.text) }
+    }
 }
 
 priv fn paint_styled(mut g: terminal.Grid, x0: u64, y: u64, w: u64, line: [u8], s0: terminal.Style) {

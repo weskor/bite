@@ -24,6 +24,12 @@ blood build -o bite && install -m 755 bite ~/.local/bin/
 Then, for Ctrl-R history, Ctrl-T paths and Alt-C directories, source `shell/bite.bash` or
 `shell/bite.zsh` from your shell's startup file. The zsh file has not been run yet.
 
+## Colours
+
+By default everything uses your terminal's own palette, and the current row is a tint of its
+background, so `bite` changes with your theme. Override parts with `--color`, using `fzf`'s names:
+`--color 'hl:#ff8800,pointer:blue'`. `NO_COLOR` or `--color bw` turns colours off.
+
 ## Speed
 
 Median time from a keypress to settled results, typing `config` over 1,000,000 paths (79 MB), 2-core
@@ -42,6 +48,7 @@ One-shot `--filter` runs are 4 to 5 times faster at about half the memory. Repro
 - Accents count: `cafe` does not find `café` yet.
 - Ranking differs: on 200 random queries both found the same lines every time and agreed on the
   first result 150 times.
+- `--color` ignores theme parts `bite` does not draw, such as `gutter`, and has no text attributes.
 - `--preview` fills in `{}`, `{+}` and `{q}`; fields such as `{1}` are refused for now. The pane
   shows colours but not images, and does not wrap. Ctrl-/ hides it without any `--bind`.
 - Not there yet: `--bind`, `--nth`, `--ansi`, listing files without input.

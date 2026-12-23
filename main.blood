@@ -36,6 +36,9 @@ Display
                         line, {+} every marked line, {q} the query, each quoted
       --preview-window  right, left, up or down, a size such as 60%, hidden;
                         default right,50%. Shift-Up/Down scroll, Ctrl-/ hides
+      --color SPEC      part:colour pairs, as in hl:#ff8800,bg+:236,pointer:red
+                        parts: fg hl fg+ bg+ hl+ info prompt pointer marker
+                        header border; bw for none. Default: your terminal's theme
 
   -h, --help            this text
       --version         the version
@@ -74,7 +77,7 @@ pub fn height_of(s: str) -> Option<Height> {
 }
 
 /// Long options that take a value, and the short ones that mean the same.
-priv const VALUED: [str; 10] = ["--preview", "--preview-window", "--query", "--filter", "--scheme", "--height", "--layout", "--prompt", "--header", "--tiebreak"]
+priv const VALUED: [str; 11] = ["--color", "--preview", "--preview-window", "--query", "--filter", "--scheme", "--height", "--layout", "--prompt", "--header", "--tiebreak"]
 
 pub fn read_args(words: [str]) -> Ask {
     let a: Args = Args {}
@@ -153,6 +156,9 @@ priv fn set_long(mut a: Args, name: str, val: str) -> Option<Ask> {
     }
     else if name == "--preview-window" {
         if read_window(mut a.preview, val) is .Some(part) { return .Some(.Bad { why: "--preview-window does not know $part" }) }
+    }
+    else if name == "--color" {
+        if read_colors(mut a.look, val) is .Some(piece) { return .Some(.Bad { why: "--color does not understand $piece" }) }
     }
     else if name == "--help" { return .Some(.Say { text: HELP }) }
     else if name == "--version" { return .Some(.Say { text: "bite $VERSION\n" }) }

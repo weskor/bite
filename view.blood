@@ -17,6 +17,82 @@ pub struct Look {
     pub header: str = "",
     pub mono: bool = false,
     pub light: bool = false,
+    /// The terminal's own background and text colour, once it has said what they are.
+    pub ground: Option<u32> = .None,
+    pub body: Option<u32> = .None,
+    pub colors: Colors = Colors {},
+}
+
+/// Colours asked for with `--color`; what is left out follows the terminal's theme.
+@derive(Copy)
+pub struct Colors {
+    pub fg: Option<terminal.Color> = .None,
+    pub hl: Option<terminal.Color> = .None,
+    pub row_fg: Option<terminal.Color> = .None,
+    pub row_bg: Option<terminal.Color> = .None,
+    pub row_hl: Option<terminal.Color> = .None,
+    pub info: Option<terminal.Color> = .None,
+    pub prompt: Option<terminal.Color> = .None,
+    pub pointer: Option<terminal.Color> = .None,
+    pub marker: Option<terminal.Color> = .None,
+    pub header: Option<terminal.Color> = .None,
+    pub border: Option<terminal.Color> = .None,
+}
+
+/// Names `fzf` themes use for parts `bite` does not have, or draws in another part's colour.
+priv const UNUSED_COLORS: [str; 14] = [
+    "bg", "gutter", "query", "disabled", "spinner", "label", "scrollbar", "separator", "preview-fg", "preview-bg", "preview-border", "preview-scrollbar", "preview-label", "selected-bg",
+]
+priv const COLOR_NAMES: [str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+
+/// `-1` (the terminal's default), `0` to `255`, `#rrggbb`, or a name such as `red` or `bright-red`.
+pub fn color_named(s: str) -> Option<terminal.Color> {
+    if s == "-1" { return .Some(terminal.Color.Default) }
+    if s.len() == 7 && s.byte(0) == '#' {
+        let n: u32 = 0
+        for i in 1..7u64 {
+            let c: u8 = s.byte(i)
+            let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+            n = n * 16 + d.to_u32()
+        }
+        return .Some(terminal.hex_color(n))
+    }
+    let bright: bool = s.starts_with("bright-")
+    let name: str = if bright { s[7..s.len()].clone() } else { s.clone() }
+    for i in 0..COLOR_NAMES.len { if COLOR_NAMES[i] == name { return .Some(terminal.Color.Ansi { idx: (i + (if bright { 8 } else { 0 })).to_u8() }) } }
+    let number: Option<u64> = try std.num.parse_u64(s)
+    match number {
+        .Some(n) => if n < 16 { .Some(terminal.Color.Ansi { idx: n.to_u8() }) } else if n < 256 { .Some(terminal.Color.Palette { idx: n.to_u8() }) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Reads `--color`: `bw`, or `part:colour` pairs with `fzf`'s names. The failure names the piece.
+pub fn read_colors(mut k: Look, text: str) -> Option<str> {
+    for piece in text.split(",") {
+        if piece == "" || piece == "16" || piece == "dark" || piece == "light" { continue }
+        if piece == "bw" || piece == "no" { k.mono = true; continue }
+        let bits: Vec<str> = piece.split(":")
+        if bits.len() != 2 { return .Some(piece.clone()) }
+        let .Some(c) = color_named(bits[1]) else { return .Some(piece.clone()) }
+        let part: str = bits[0].clone()
+        if part == "fg" { k.colors.fg = .Some(c) }
+        else if part == "hl" { k.colors.hl = .Some(c) }
+        else if part == "fg+" { k.colors.row_fg = .Some(c) }
+        else if part == "bg+" { k.colors.row_bg = .Some(c) }
+        else if part == "hl+" { k.colors.row_hl = .Some(c) }
+        else if part == "info" { k.colors.info = .Some(c) }
+        else if part == "prompt" { k.colors.prompt = .Some(c) }
+        else if part == "pointer" { k.colors.pointer = .Some(c) }
+        else if part == "marker" { k.colors.marker = .Some(c) }
+        else if part == "header" { k.colors.header = .Some(c) }
+        else if part == "border" { k.colors.border = .Some(c) }
+        else {
+            let known: bool = for u in UNUSED_COLORS { if u == part { break true } } else { false }
+            if !known { return .Some(piece.clone()) }
+        }
+    }
+    .None
 }
 
 /// Rows that are not the list: prompt, counts and an optional header.
@@ -28,6 +104,9 @@ pub fn Look.up_step(k: Look) -> i64 { if k.layout is .Up { 1 } else { -1 } }
 priv struct Inks {
     priv text: terminal.Style,
     priv faint: terminal.Style,
+    priv info: terminal.Style,
+    priv header: terminal.Style,
+    priv border: terminal.Style,
     priv accent: terminal.Style,
     priv hit: terminal.Style,
     priv row: terminal.Style,
@@ -38,6 +117,25 @@ priv struct Inks {
 
 priv fn style(fg: terminal.Color, bg: terminal.Color, attr: terminal.Attr) -> terminal.Style { terminal.Style { fg, bg, attr } }
 
+/// `a` moved `t` hundredths of the way to `b`, channel by channel.
+pub fn blend(a: u32, b: u32, t: u32) -> u32 {
+    let out: u32 = 0
+    for i in 0..3u32 {
+        let shift: u32 = i * 8
+        out = out | ((((a >> shift) & 255) * (100 - t) + ((b >> shift) & 255) * t) / 100) << shift
+    }
+    out
+}
+
+/// The tint behind the current row: the theme's background, nudged toward its text colour.
+priv fn tint_of(k: Look) -> terminal.Color {
+    match k.ground {
+        .Some(g) => terminal.hex_color(blend(g, k.body ?? (if k.light { 0x000000 } else { 0xFFFFFF }), 13)),
+        .None => terminal.Color.Palette { idx: if k.light { 254 } else { 236 } },
+    }
+}
+
+/// Default styles use only the terminal's palette, so they change with its theme.
 priv fn inks_of(k: Look) -> Inks {
     let d: terminal.Color = terminal.Color.Default
     let none: terminal.Attr = terminal.ATTR_NONE
@@ -45,21 +143,27 @@ priv fn inks_of(k: Look) -> Inks {
     if k.mono {
         let rev: terminal.Attr = terminal.ATTR_REVERSE
         let under: terminal.Attr = terminal.attr_with(bold, terminal.ATTR_UNDERLINE)
+        let dim: terminal.Style = style(d, d, terminal.ATTR_DIM)
         return Inks {
-            text: style(d, d, none), faint: style(d, d, terminal.ATTR_DIM), accent: style(d, d, bold), hit: style(d, d, under),
+            text: style(d, d, none), faint: dim, info: dim, header: dim, border: dim, accent: style(d, d, bold), hit: style(d, d, under),
             row: style(d, d, rev), row_hit: style(d, d, terminal.attr_with(rev, under)), edge: style(d, d, bold), mark: style(d, d, bold),
         }
     }
-    let red: u32 = if k.light { 0xB4232A } else { 0xF2545B }
-    let tint: terminal.Color = terminal.hex_color(if k.light { 0xE9E4E1 } else { 0x33292B })
-    let strong: terminal.Color = terminal.hex_color(if k.light { 0x1C1917 } else { 0xFAF7F5 })
-    let gold: terminal.Color = terminal.hex_color(if k.light { 0x8A5A00 } else { 0xE9B44C })
-    let grey: terminal.Color = terminal.hex_color(if k.light { 0x78716C } else { 0x8C8380 })
+    let c: Colors = k.colors
+    let red: terminal.Color = terminal.Color.Ansi { idx: 1 }
+    let tint: terminal.Color = c.row_bg ?? tint_of(k)
+    let hl: terminal.Color = c.hl ?? red
     Inks {
-        text: style(d, d, none), faint: style(grey, d, none), accent: style(terminal.hex_color(red), d, bold),
-        hit: style(terminal.hex_color(red), d, bold), row: style(strong, tint, none),
-        row_hit: style(terminal.hex_color(red), tint, bold), edge: style(terminal.hex_color(red), tint, bold), mark: style(gold, d, bold),
+        text: style(c.fg ?? d, d, none), faint: quiet(.None), info: quiet(c.info), header: quiet(c.header), border: quiet(c.border),
+        accent: style(c.prompt ?? red, d, bold), hit: style(hl, d, bold),
+        row: style(c.row_fg ?? c.fg ?? d, tint, none), row_hit: style(c.row_hl ?? hl, tint, bold),
+        edge: style(c.pointer ?? red, tint, bold), mark: style(c.marker ?? terminal.Color.Ansi { idx: 3 }, d, bold),
     }
+}
+
+/// A colour that was asked for as it is, or the text colour dimmed.
+priv fn quiet(o: Option<terminal.Color>) -> terminal.Style {
+    match o { .Some(c) => style(c, terminal.Color.Default, terminal.ATTR_NONE), .None => style(terminal.Color.Default, terminal.Color.Default, terminal.ATTR_DIM) }
 }
 
 /// One drawable piece of a candidate: its bytes in `Pieces.text`, its width, and whether it matched.
@@ -180,10 +284,9 @@ pub fn status_text(p: Picker) -> str {
 pub fn paint_frame(mut g: terminal.Grid, p: Picker, k: Look, v: Preview) {
     let ink: Inks = inks_of(k)
     let s: Split = split(g.cols, g.rows, v)
-    if s.preview is .Some(a) { paint_preview(mut g, a, v, ink.faint) }
-    if s.rule is .Some(r) {
-        if r.w == 1 { terminal.vline(mut g, r.x, r.y, r.h, terminal.Border.Single, ink.faint) }
-        else { terminal.hline(mut g, r.x, r.y, r.w, terminal.Border.Single, ink.faint) }
+    if s.preview is .Some(a) {
+        paint_preview(mut g, a, v)
+        if s.rule is .Some(r) { paint_rule(mut g, r, a.h, v, ink) }
     }
     paint_list(mut g, s.list, p, k, ink)
 }
@@ -195,12 +298,12 @@ priv fn paint_list(mut g: terminal.Grid, a: Area, p: Picker, k: Look, ink: Inks)
     if a.h < 2 { return }
     let info_y: u64 = row_y(up, a, 1)
     let end: u64 = a.x + a.w
-    let x: u64 = terminal.put_str_clipped(mut g, a.x + 2, info_y, a.w - 2, status_text(p), ink.faint) + 1
-    if x < end { terminal.hline(mut g, x, info_y, end - x, terminal.Border.Single, ink.faint) }
+    let x: u64 = terminal.put_str_clipped(mut g, a.x + 2, info_y, a.w - 2, status_text(p), ink.info) + 1
+    if x < end { terminal.hline(mut g, x, info_y, end - x, terminal.Border.Single, ink.border) }
     let first: u64 = 2
     if k.header.len() > 0 && a.h > 2 {
         let ps: Pieces = pieces_of(k.header, [], 0)
-        paint_line(mut g, a.x + 2, row_y(up, a, 2), a.w - 2, ps, ink.faint, ink.faint, ink.faint)
+        paint_line(mut g, a.x + 2, row_y(up, a, 2), a.w - 2, ps, ink.header, ink.header, ink.header)
         first = 3
     }
     let brush: Paintbrush = Paintbrush { m: fuzzy.Matcher.new(p.set.mode), pos: [] }

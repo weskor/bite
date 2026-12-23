@@ -183,8 +183,8 @@ def preview_quotes_hostile_names():
 
 @test
 def preview_scrolls_and_hides():
-    s = Shell(90, 14); s.run(f"ls {FILES}", f"--preview 'cat {FILES}/{{}}' -q long"); until(lambda x: "line 1 " in x and "1/199" in x, "preview")
-    s.keys("S-Down", "S-Down"); until(lambda x: "3/199" in x and "line 3" in x, "scroll")
+    s = Shell(90, 14); s.run(f"ls {FILES}", f"--preview 'cat {FILES}/{{}}' -q long"); until(lambda x: "line 1\n" in x and "┃" in x, "preview and thumb")
+    s.keys("S-Down", "S-Down"); until(lambda x: "line 1\n" not in x and "line 2\n" not in x and "line 3\n" in x, "scroll")
     s.keys("C-_"); until(lambda x: "│" not in x, "hidden"); s.keys("C-_"); until(lambda x: "│" in x and "line" in x, "back"); s.keys("Escape"); s.end()
 
 @test
@@ -207,6 +207,22 @@ def preview_cannot_steal_the_keyboard():
 def preview_in_a_short_inline_picker():
     s = Shell(90, 20); s.run("seq 9", "--height 8 --preview 'echo p{}' --preview-window up,2"); until(lambda x: "p1" in x and "9/9" in x, "preview"); s.keys("Enter"); eq(s.end(), (0, b"1\n"))
     time.sleep(.2); assert "p1" not in screen()
+
+@test
+def the_divider_shows_the_position_and_covers_no_text():
+    s = Shell(60, 16); s.run(f"ls {FILES}", f"--preview 'cat {FILES}/{{}}' --preview-window up,5 -q long")
+    x = until(lambda x: "─ 1/199 ─" in x, "line numbers on the divider"); assert "line 1\n" in x, x
+    s.keys("S-Down"); until(lambda x: "─ 2/199 ─" in x, "scrolled"); s.keys("Escape"); s.end()
+
+@test
+def colours_follow_the_theme_unless_asked():
+    def ansi(): return tmux("capture-pane", "-N", "-e", "-p", "-t", "t")
+    os.environ["COLORTERM"] = "truecolor"
+    s = Shell(); s.run("seq 30"); s.text("7"); until(lambda x: "3/30" in x, "filter"); a = ansi()
+    assert re.search(r"\x1b\[[0-9;]*31m", a) and "38;2;" not in a, repr(a)
+    s.keys("Escape"); s.end(); s.run("seq 30", "--color hl:#00ff88,bg+:#102030"); s.text("7"); until(lambda x: "3/30" in x, "filter"); a = ansi()
+    assert "38;2;0;255;136" in a and "48;2;16;32;48" in a, repr(a); s.keys("Escape"); s.end()
+    r = subprocess.run([BITE, "--color", "hl:pink"], stdin=subprocess.DEVNULL, capture_output=True, text=True); eq(r.returncode, 2); assert "hl:pink" in r.stderr
 
 @test
 def field_placeholders_are_refused_clearly():

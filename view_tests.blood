@@ -1,0 +1,43 @@
+/// Colours: what `--color` accepts, and that the defaults leave the choice to the terminal.
+namespace bite
+
+test "colour names" {
+    assert color_named("-1") == .Some(terminal.Color.Default)
+    assert color_named("red") == .Some(terminal.Color.Ansi { idx: 1 })
+    assert color_named("bright-blue") == .Some(terminal.Color.Ansi { idx: 12 })
+    assert color_named("9") == .Some(terminal.Color.Ansi { idx: 9 })
+    assert color_named("236") == .Some(terminal.Color.Palette { idx: 236 })
+    assert color_named("#Ff8800") == .Some(terminal.hex_color(0xFF8800))
+    for bad in ["256", "#ff88", "#gg0000", "pink", "", "-2"] { assert color_named(bad) is .None }
+}
+
+test "colour specs" {
+    let k: Look = Look {}
+    assert read_colors(mut k, "hl:#ff8800,bg+:236,bg:-1,spinner:2,dark") is .None
+    assert k.colors.hl == .Some(terminal.hex_color(0xFF8800)) && k.colors.row_bg == .Some(terminal.Color.Palette { idx: 236 }) && !k.mono
+    assert read_colors(mut k, "bw") is .None && k.mono
+    assert read_colors(mut k, "hl:pink") == .Some("hl:pink")
+    assert read_colors(mut k, "sparkle:1") == .Some("sparkle:1")
+    assert read_colors(mut k, "hl") == .Some("hl")
+}
+
+test "defaults carry no fixed colour" {
+    let ink: Inks = inks_of(Look {})
+    for s in [ink.text, ink.faint, ink.info, ink.header, ink.border, ink.accent, ink.hit, ink.row, ink.row_hit, ink.edge, ink.mark] { assert !(s.fg is terminal.Color.Rgb { .. }) }
+    // The tint is derived from the background the terminal reports.
+    assert inks_of(Look { ground: .Some(0x1A1B26) }).row.bg == terminal.hex_color(blend(0x1A1B26, 0xFFFFFF, 13))
+    assert inks_of(Look { ground: .Some(0xFFFFFF), light: true }).row.bg == terminal.hex_color(0xDDDDDD)
+}
+
+test "the scroll thumb stays on its track and reaches both ends" (seed: u64, mut random: std.Tape) {
+    let len: u64 = 1 + random.pick(60)
+    let page: u64 = 1 + random.pick(60)
+    let n: u64 = 1 + random.pick(5000)
+    let top: u64 = random.pick(n)
+    if thumb(len, n, page, top) is .Some(t) {
+        let (at, size) = t
+        assert size >= 1 && at + size <= len
+        if top == 0 { assert at == 0 }
+        if n > page && top >= n - page { assert at + size == len }
+    } else { assert n <= page && top == 0 }
+}
