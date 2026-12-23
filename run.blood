@@ -6,6 +6,8 @@ namespace bite
 priv const READ_SLICE_NS: u64 = 12_000_000
 /// Frames while input streams in; keys always draw at once.
 priv const STREAM_FRAME_NS: u64 = 50_000_000
+/// How long one turn lists files before it looks at the keyboard again.
+priv const LIST_TURN_NS: u64 = 12_000_000
 /// How long one turn scores before it looks at the keyboard again.
 priv const SCORE_TURN_NS: u64 = 12_000_000
 priv const INTERRUPTED: u8 = 130
@@ -42,9 +44,12 @@ priv fn read_ready(mut p: Picker, wch: terminal.WakeChannel) -> bool needs { std
     }
 }
 
-/// Reads all of standard input, for the modes that must see everything before deciding.
-pub fn read_everything(mut p: Picker) needs { std.sys.Stdio } {
-    loop {
+/// Takes every candidate, for the modes that must see everything before deciding: the files still
+/// to be listed, or else all of standard input.
+pub fn read_everything(mut p: Picker, mut files: Files) needs { std.sys.Stdio, std.os.Libc } {
+    let listing: bool = files.more
+    files.list(mut p.text, 0)
+    while !listing {
         let got: u64 = try { std.sys.Stdio.read_in(mut p.text)? } catch { std.sys.IoError { .. } => 0 }
         if got == 0 { break }
     }
@@ -189,9 +194,10 @@ priv fn apply_event(mut p: Picker, mut k: Look, mut v: Preview, preview_rows: u6
     }
 }
 
-/// Runs the picker on `/dev/tty` until a choice or an abort. Standard output stays untouched, so
+/// Runs the picker on `/dev/tty` until a choice or an abort. Candidates come from `files` while it
+/// has `more`, else from standard input until `p.eof`. Standard output stays untouched, so
 /// `$(bite)` captures only the choice.
-pub fn run_picker(mut p: Picker, mut k: Look, mut v: Preview, height: Height, print_query: bool, end: u8) -> Outcome
+pub fn run_picker(mut p: Picker, mut k: Look, mut v: Preview, mut files: Files, height: Height, print_query: bool, end: u8) -> Outcome
     needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup }
 {
     let tty: std.os.Fd = try { std.sys.Fs.open("/dev/tty", .ReadWrite)? } catch {
@@ -238,7 +244,7 @@ pub fn run_picker(mut p: Picker, mut k: Look, mut v: Preview, height: Height, pr
             next_stream_frame = host.now() + STREAM_FRAME_NS
         }
         let due: u64 = rt.keys.deadline
-        if p.behind() { due = 1 }
+        if p.behind() || files.more { due = 1 }
         else if (p.rows_stale || fresh) && (due == 0 || next_stream_frame < due) { due = next_stream_frame }
         if job.child is .Some(_) {
             let t: u64 = host.now()
@@ -247,7 +253,7 @@ pub fn run_picker(mut p: Picker, mut k: Look, mut v: Preview, height: Height, pr
         }
         let left: i64 = if due == 0 { -1i64 } else { let t: u64 = host.now(); if due <= t { 0i64 } else { (due - t).to_i64() } }
         host.sync_input_deadline(rt.keys.deadline)
-        let ready: i32 = wch.wait_host(mut host, if p.eof { -1 } else { 0 }, left)
+        let ready: i32 = wch.wait_host(mut host, if p.eof || files.more { -1 } else { 0 }, left)
         if ready < 0 { break Act.Abort }
         if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 {
             let size: terminal.Winsize = host.size()
@@ -256,6 +262,11 @@ pub fn run_picker(mut p: Picker, mut k: Look, mut v: Preview, height: Height, pr
         }
         if (ready & terminal.WAIT_EXTRA) != 0 {
             if !read_ready(mut p, wch) { p.eof = true; dirty = true }
+            p.absorb()
+        }
+        if files.more {
+            files.list(mut p.text, LIST_TURN_NS)
+            if !files.more { p.eof = true; dirty = true }
             p.absorb()
         }
         if job.drain(mut v, host.now()) { dirty = true }
@@ -281,6 +292,7 @@ pub fn run_picker(mut p: Picker, mut k: Look, mut v: Preview, height: Height, pr
         if rt.is_dirty() { dirty = true }
     }
     Job.close(move job)
+    files.close()
     // Accept what is on screen for the query as typed, even if its last keys were not drawn yet.
     if act is .Accept { let _ = p.refresh(0) }
     let drawn: u64 = host.inline_rows().to_u64()

@@ -1,11 +1,12 @@
 # bite
 
 An interactive fuzzy picker for the terminal, written in [Blood](https://github.com/anomalyco/blood).
-Pipe lines in, type, press Enter, get your choice on standard output.
+Pipe lines in, type, press Enter, get your choice on standard output. With nothing piped in, it
+offers the files under the current directory.
 
 ```sh
 git branch --format='%(refname:short)' | bite | xargs git switch
-vim "$(bfd | bite --preview 'cat {}')"
+vim "$(bite --preview 'cat {}')"
 ```
 
 Flags, keys, query syntax and exit codes follow `fzf` where both have them. Run `bite --help` for
@@ -51,7 +52,9 @@ One-shot `--filter` runs are 4 to 5 times faster at about half the memory. Repro
 - `--color` ignores theme parts `bite` does not draw, such as `gutter`, and has no text attributes.
 - `--preview` fills in `{}`, `{+}` and `{q}`; fields such as `{1}` are refused for now. The pane
   shows colours but not images, and does not wrap. Ctrl-/ hides it without any `--bind`.
-- Not there yet: `--bind`, `--nth`, `--ansi`, listing files without input.
+- With nothing piped in it lists what `fzf` lists by default: hidden files too, links followed,
+  `.git` and `node_modules` left out. `FZF_DEFAULT_COMMAND` and the `--walker` flags are not read.
+- Not there yet: `--bind`, `--nth`, `--ansi`.
 
 ## Design
 
@@ -59,6 +62,7 @@ One-shot `--filter` runs are 4 to 5 times faster at about half the memory. Repro
 |---|---|
 | `main.blood` | flags, `--filter`, exit codes |
 | `run.blood` | the loop: keyboard and input together, scoring in short turns |
+| `files.blood` | listing files when nothing is piped in |
 | `picker.blood` | the state and what keys do; no terminal, so tests drive it directly |
 | `view.blood` | drawing; candidate text is treated as hostile |
 | `preview.blood` | filling in the command, layout, coloured output |

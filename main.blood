@@ -1,5 +1,5 @@
 /// `bite`: an interactive fuzzy picker for the terminal. Candidates come in on standard input,
-/// the choice goes out on standard output, and everything between happens on `/dev/tty`.
+/// or are the files here when it is a terminal; the choice goes out on standard output, and everything between happens on `/dev/tty`.
 /// Flags, keys and exit codes follow `fzf` wherever both have them: `0` something was chosen,
 /// `1` nothing matched, `2` an error, `130` interrupted.
 namespace bite
@@ -10,6 +10,7 @@ pub const HELP: str = """
 bite - a fuzzy picker
 
 Usage: command | bite [options]
+       bite [options]          choose among the files under this directory
 
 Search
   -q, --query TEXT      start with TEXT as the query
@@ -193,9 +194,9 @@ priv fn say(bytes: [u8], code: u8) -> u8 needs { std.sys.Stdio } {
 }
 
 /// `--filter`: the engine's streaming path when it orders the same way, else the picker's own.
-priv fn run_filter(a: Args, query: str) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+priv fn run_filter(a: Args, query: str, mut files: Files) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     let p: Picker = Picker.start(a.set, query)
-    read_everything(mut p)
+    read_everything(mut p, mut files)
     let end: u8 = if a.print0 { 0 } else { '\n' }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     if a.print_query { out.push_str(query); out.push_byte(end) }
@@ -216,15 +217,14 @@ priv fn run_filter(a: Args, query: str) -> u8 needs { std.tasks.Tasks, std.sys.C
 priv fn run_args(move a: Args) -> u8
     needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup }
 {
-    if a.filter is .Some(q) { return run_filter(a, q) }
-    if std.sys.Stdio.is_tty(0) {
-        std.sys.Stdio.eprintln("bite: nothing to choose from; pipe lines in, for example: ls | bite")
-        return 2
-    }
+    // Nothing is piped in: offer the files here. Their names may hold newlines, so NUL ends them.
+    let files: Files = Files {}
+    if std.sys.Stdio.is_tty(0) { files = Files.here(); a.set.sep = 0 }
+    if a.filter is .Some(q) { return run_filter(a, q, mut files) }
     let end: u8 = if a.print0 { 0 } else { '\n' }
     let p: Picker = Picker.start(a.set, a.query)
     if a.select_one || a.exit_empty {
-        read_everything(mut p)
+        read_everything(mut p, mut files)
         let _ = p.refresh(0)
         if (p.matched == 1 && a.select_one) || (p.matched == 0 && a.exit_empty) {
             let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -233,7 +233,7 @@ priv fn run_args(move a: Args) -> u8
         }
     }
     let preview: Preview = Preview.start(a.preview.clone())
-    match run_picker(mut p, mut a.look, mut preview, a.height, a.print_query, end) {
+    match run_picker(mut p, mut a.look, mut preview, mut files, a.height, a.print_query, end) {
         .Done { code, out } => say(out.view_of(), code),
         .NoTerminal { why } => { std.sys.Stdio.eprintln("bite: cannot open the terminal: $why"); 2 },
     }

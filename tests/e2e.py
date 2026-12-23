@@ -29,12 +29,14 @@ class Shell:
         tmux("kill-server"); Shell.made += 1; SOCK = f"bite-e2e-{os.getpid()}-{Shell.made}"
         tmux("new-session", "-d", "-s", "t", "-x", str(cols), "-y", str(rows), "env PS1='$ ' bash --norc --noprofile")
         until(lambda s: "$" in s, "prompt")
-    def run(self, src, args=""):
+    def run(self, src, args=""): self.go(f"{BITE} {args} < <({src})")
+    def run_in(self, folder, args=""): self.go(f"cd {shlex.quote(folder)}; {BITE} {args}")  # standard input stays the terminal
+    def go(self, cmd):
         self.out = os.path.join(TMP, "out"); self.rc = os.path.join(TMP, "rc")
         for f in (self.out, self.rc):
             if os.path.exists(f): os.remove(f)
         sc = os.path.join(TMP, "go.sh")
-        open(sc, "w").write(f"echo above\n{BITE} {args} < <({src}) > {self.out}\necho $? > {self.rc}.tmp; mv {self.rc}.tmp {self.rc}\n")
+        open(sc, "w").write(f"echo above\n{cmd} > {self.out}\necho $? > {self.rc}.tmp; mv {self.rc}.tmp {self.rc}\n")
         tmux("send-keys", "-t", "t", f"clear; bash {sc}", "Enter")
     def keys(self, *k): tmux("send-keys", "-t", "t", *k)
     def text(self, s): tmux("send-keys", "-t", "t", "-l", s)
@@ -227,6 +229,24 @@ def colours_follow_the_theme_unless_asked():
 @test
 def field_placeholders_are_refused_clearly():
     r = subprocess.run([BITE, "--preview", "cat {1}"], stdin=subprocess.DEVNULL, capture_output=True, text=True); eq(r.returncode, 2); assert "{1}" in r.stderr
+
+TREE = os.path.join(TMP, "tree")
+for d in (".git", ".hid", "node_modules", "sub/deep", "sub/node_modules", "empty", "shut"): os.makedirs(os.path.join(TREE, d))
+for f in ("a.txt", ".dot", ".git/x", ".hid/h", "node_modules/n", "sub/deep/b", "sub/node_modules/n", "sp ace", "two\nlines", "shut/x"): open(os.path.join(TREE, f), "w").close()
+open(os.path.join(TREE, ".gitignore"), "w").write("a.txt\n"); open(os.fsencode(TREE) + b"/bad\xff", "w").close()
+for to, at in (("sub", "link"), ("..", "sub/up"), (".", "self"), ("/nonexistent", "broken"), ("a.txt", "flink")): os.symlink(to, os.path.join(TREE, at))
+os.chmod(os.path.join(TREE, "shut"), 0)
+LISTED = sorted([b".dot", b".gitignore", b".hid/h", b"a.txt", b"bad\xff", b"broken", b"flink", b"link/deep/b", b"sp ace", b"sub/deep/b", b"two\nlines"] + ([b"shut/x"] if os.getuid() == 0 else []))
+
+@test
+def without_input_it_lists_the_files_here():
+    s = Shell(); s.run_in(TREE, "-f '' --print0"); rc, out = s.end(); eq(rc, 0); eq(sorted(out.split(b"\0")[:-1]), LISTED)
+
+@test
+def without_input_it_picks_a_file():
+    s = Shell(); s.run_in(TREE); until(lambda x: f"{len(LISTED)}/{len(LISTED)}" in x and "…" not in x, "count"); s.text("subdeep"); until(lambda x: f"1/{len(LISTED)}" in x, "filter")
+    s.keys("Enter"); eq(s.end(), (0, b"sub/deep/b\n")); s.run_in(TREE, "-1 -q lines"); eq(s.end(), (0, b"two\nlines\n"))
+    s.run_in(os.path.join(TREE, "empty")); until(lambda x: "0/0" in x, "empty"); s.keys("Escape"); eq(s.end(), (130, b""))
 
 try:
     for t in tests:

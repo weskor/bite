@@ -14,7 +14,8 @@ bindings, end-to-end and property tests.
 - [ ] Preview: wrap, start line (`+N`), wake on output instead of polling every 8 ms
 - [ ] Accent folding: `cafe` finds `café`
 - [ ] `--nth`, `--with-nth`, `--delimiter`
-- [ ] `BITE_DEFAULT_OPTS`, and a built-in file walk when nothing is piped in (`walk` package)
+- [x] A built-in file walk when nothing is piped in (not the `walk` package: it cannot follow links)
+- [ ] `BITE_DEFAULT_OPTS`
 - [ ] Run the zsh bindings on a real machine; add fish if wanted
 - [ ] Measure on GCP M2 and M4, and on macOS
 

@@ -1,0 +1,106 @@
+/// The files under the current directory, for when nothing is piped in. What it lists follows
+/// `fzf`'s own walker: hidden files too, symbolic links followed, `.git` and `node_modules` left
+/// out, ignore files not read. It works in turns, so the list is usable while it is still going.
+namespace bite
+
+/// One read of a directory: about a thousand names between looks at the clock.
+priv const DIRENT_CHUNK: u64 = 32_768
+priv const DT_DIR: u8 = 4
+priv const DT_LNK: u8 = 10
+priv const DT_UNKNOWN: u8 = 0
+
+/// A walk in progress. Names go out as raw bytes, each ended by NUL, the one byte no path holds.
+pub struct Files {
+    /// Whether there is anything left to list.
+    pub more: bool = false,
+    /// Directories found, nearest first; `dirs[next..]` are still to be read. The start is empty
+    /// and every other one ends in `/`, so a path is its directory and its name put together.
+    priv dirs: Vec<std.bytes.Bytes> = [],
+    priv next: u64 = 0,
+    /// The directory being read and its descriptor, `-1` between directories.
+    priv dir: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv fd: i32 = -1,
+    priv cur: std.os.DirCursor = std.os.DirCursor.new(),
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+pub fn Files.here() -> Files {
+    let f: Files = Files { more: true }
+    f.dirs.push(std.bytes.Bytes.new())
+    f
+}
+
+/// Lists into `out` for about `budget` nanoseconds (`0`: to the end).
+pub fn Files.list(mut f: Files, mut out: std.bytes.Bytes, budget: u64) needs { std.os.Libc } {
+    let until: u64 = std.perf.now_ns() + budget
+    while f.more {
+        if f.fd < 0 { f.enter() } else { f.read_some(mut out) }
+        if budget > 0 && std.perf.now_ns() >= until { return }
+    }
+}
+
+/// Gives back the open directory of a walk that is not finished.
+pub fn Files.close(mut f: Files) needs { std.os.Libc } {
+    if f.fd >= 0 { std.os.DirFd.close_quiet(std.os.DirFd.from_raw(f.fd)) }
+    f.fd = -1
+    f.more = false
+}
+
+/// Opens the next directory. One that will not open is passed over, as `fzf` does.
+priv fn Files.enter(mut f: Files) needs { std.os.Libc } {
+    if f.next >= f.dirs.len() { f.more = false; return }
+    f.dir = std.mem.take(mut f.dirs[f.next])
+    f.next += 1
+    f.cur = std.os.DirCursor.new()
+    f.fd = try { std.os.DirFd.into_raw(std.os.DirFd.open_path_bytes(or_dot(f.dir.view_of()), true)?) } catch { std.os.Errno { .. } => -1 }
+}
+
+/// Takes one chunk of names from the open directory, and closes it after the last.
+priv fn Files.read_some(mut f: Files, mut out: std.bytes.Bytes) needs { std.os.Libc } {
+    let fd: std.os.DirFd = std.os.DirFd.from_raw(f.fd)
+    let got: bool = try { f.cur.read_chunk(fd, mut f.buf, DIRENT_CHUNK)? } catch { std.os.Errno { .. } => false }
+    let _ = std.os.DirFd.into_raw(move fd)
+    if !got {
+        std.os.DirFd.close_quiet(std.os.DirFd.from_raw(f.fd))
+        f.fd = -1
+        return
+    }
+    loop {
+        let ent: Option<std.os.RawDirent> = try { f.cur.next_in_chunk(f.buf)? } catch { std.os.Errno { .. } => .None }
+        let .Some(e) = ent else { return }
+        let path: std.bytes.Bytes = std.bytes.Bytes.new()
+        path.push_bytes(f.dir.view_of())
+        path.push_bytes(f.buf.view_of()[e.name_off..e.name_off + e.name_len])
+        if is_dir(path.view_of(), f.dir.view_of(), e.dtype) is .Some(enter) {
+            let name: [u8] = f.buf.view_of()[e.name_off..e.name_off + e.name_len]
+            if enter && !std.bytes.eq(name, b".git") && !std.bytes.eq(name, b"node_modules") {
+                path.push_byte('/')
+                f.dirs.push(path)
+            }
+        } else {
+            out.push_bytes(path.view_of())
+            out.push_byte(0)
+        }
+    }
+}
+
+/// `None` for something to list; for a directory, whether to go in. A link back to a directory
+/// it lies in would never end, so that one is not entered.
+priv fn is_dir(path: [u8], parent: [u8], dtype: u8) -> Option<bool> needs { std.os.Libc } {
+    if dtype == DT_DIR { return .Some(true) }
+    if dtype != DT_LNK && dtype != DT_UNKNOWN { return .None }
+    let .Some(st) = stat_of(path) else { return .None }
+    if !(st.kind is .Dir) { return .None }
+    let at: u64 = 0
+    loop {
+        if stat_of(or_dot(parent[0..at])) is .Some(up) && up.dev == st.dev && up.inode == st.inode { return .Some(false) }
+        if at >= parent.len { return .Some(true) }
+        at = std.bytes.find_byte(parent, at, parent.len, '/') + 1
+    }
+}
+
+priv fn stat_of(path: [u8]) -> Option<std.sys.Stat> needs { std.os.Libc } {
+    try { .Some(std.sys.stat_meta(std.os.stat_bytes(path)?)) } catch { std.os.Errno { .. } => .None }
+}
+
+priv fn or_dot(dir: [u8]) -> [u8] { if dir.len == 0 { b"." } else { dir } }
