@@ -12,9 +12,14 @@ bite - a fuzzy picker
 Usage: command | bite [options]
        bite [options]          choose among the files under this directory
 
+Input
+      --walker-root DIR...  list the files under each DIR, even if lines are
+                        piped in
+
 Search
   -q, --query TEXT      start with TEXT as the query
   -f, --filter TEXT     no interface: print what matches TEXT, best first
+      --limit N         with --filter, print only the best N
   -e, --exact           match words as written; start a word with ' for fuzzy
   -i / +i               ignore case / respect case (default: smart)
       --no-sort, +s     keep input order
@@ -54,6 +59,9 @@ pub struct Args {
     preview: PreviewSpec = PreviewSpec {},
     query: str = "",
     filter: Option<str> = .None,
+    /// Most lines `--filter` prints; `0` is all.
+    limit: u64 = 0,
+    roots: Vec<str> = [],
     height: Height = .Full,
     select_one: bool = false,
     exit_empty: bool = false,
@@ -78,7 +86,7 @@ pub fn height_of(s: str) -> Option<Height> {
 }
 
 /// Long options that take a value, and the short ones that mean the same.
-priv const VALUED: [str; 11] = ["--color", "--preview", "--preview-window", "--query", "--filter", "--scheme", "--height", "--layout", "--prompt", "--header", "--tiebreak"]
+priv const VALUED: [str; 13] = ["--walker-root", "--limit", "--color", "--preview", "--preview-window", "--query", "--filter", "--scheme", "--height", "--layout", "--prompt", "--header", "--tiebreak"]
 
 pub fn read_args(words: [str]) -> Ask {
     let a: Args = Args {}
@@ -99,6 +107,11 @@ pub fn read_args(words: [str]) -> Ask {
             }
             if !takes && val is .Some(_) { return .Bad { why: "$name takes no value" } }
             if set_long(mut a, name, val ?? "") is .Some(r) { return r }
+            // More directories may follow the first, up to the next option.
+            while name == "--walker-root" && i < words.len && !words[i].starts_with("-") && !words[i].starts_with("+") {
+                a.roots.push(words[i].clone())
+                i += 1
+            }
             continue
         }
         if w == "+m" { a.set.multi = false; continue }
@@ -129,12 +142,21 @@ pub fn read_args(words: [str]) -> Ask {
             else { return .Bad { why: "unknown option: $w" } }
         }
     }
+    if a.limit > 0 && a.filter is .None { return .Bad { why: "--limit works only with --filter" } }
     .Run { args: a }
 }
 
 priv fn set_long(mut a: Args, name: str, val: str) -> Option<Ask> {
     if name == "--query" { a.query = val.clone() }
     else if name == "--filter" { a.filter = .Some(val.clone()) }
+    else if name == "--walker-root" {
+        if val.len() == 0 { return .Some(.Bad { why: "--walker-root needs a directory" }) }
+        a.roots.push(val.clone())
+    }
+    else if name == "--limit" {
+        a.limit = try { std.num.parse_u64(val)? } catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
+        if a.limit == 0 { return .Some(.Bad { why: "--limit wants a number above zero" }) }
+    }
     else if name == "--exact" { a.set.exact = true }
     else if name == "--ignore-case" { a.set.mode = .Insensitive }
     else if name == "--no-ignore-case" { a.set.mode = .Sensitive }
@@ -200,7 +222,7 @@ priv fn run_filter(a: Args, query: str, mut files: Files) -> u8 needs { std.task
     let end: u8 = if a.print0 { 0 } else { '\n' }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     if a.print_query { out.push_str(query); out.push_byte(end) }
-    if a.set.rank is .Length && !a.set.tac {
+    if a.set.rank is .Length && !a.set.tac && a.limit == 0 {
         if out.len() > 0 { let _ = say(out.view_of(), 0); out.clear() }
         let o: Options = Options { query: query.clone(), mode: a.set.mode, sort: a.set.sort, exact: a.set.exact, read0: a.set.sep == 0, print0: a.print0, threads: a.set.threads }
         let any: bool = try { filter_text(p.text.view_of(), o, mut out, true)? } catch {
@@ -209,17 +231,20 @@ priv fn run_filter(a: Args, query: str, mut files: Files) -> u8 needs { std.task
         return if any { 0 } else { 1 }
     }
     let _ = p.refresh(0)
-    p.widen_all()
-    for h in p.rows { out.push_bytes(p.text.view_of()[h.start..hit_raw_end(h)]); out.push_byte(end) }
+    if a.limit == 0 || a.limit > p.rows.len() { p.widen_all() }
+    let most: u64 = if a.limit == 0 { p.rows.len() } else { std.num.min(a.limit, p.rows.len()) }
+    for h in p.rows.view_of()[0..most] { out.push_bytes(p.text.view_of()[h.start..hit_raw_end(h)]); out.push_byte(end) }
     say(out.view_of(), if p.rows.len() > 0 { 0 } else { 1 })
 }
 
 priv fn run_args(move a: Args) -> u8
     needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup }
 {
-    // Nothing is piped in: offer the files here. Their names may hold newlines, so NUL ends them.
+    // Offer files when asked to, or when nothing is piped in. Their names may hold newlines, so NUL
+    // ends them.
     let files: Files = Files {}
-    if std.sys.Stdio.is_tty(0) { files = Files.here(); a.set.sep = 0 }
+    if a.roots.len() > 0 { files = Files.under(a.roots.view_of()); a.set.sep = 0 }
+    else if std.sys.Stdio.is_tty(0) { files = Files.here(); a.set.sep = 0 }
     if a.filter is .Some(q) { return run_filter(a, q, mut files) }
     let end: u8 = if a.print0 { 0 } else { '\n' }
     let p: Picker = Picker.start(a.set, a.query)

@@ -1,6 +1,7 @@
-/// The files under the current directory, for when nothing is piped in. What it lists follows
-/// `fzf`'s own walker: hidden files too, symbolic links followed, `.git` and `node_modules` left
-/// out, ignore files not read. It works in turns, so the list is usable while it is still going.
+/// The files under the current directory, or under each `--walker-root`, for when nothing is piped
+/// in. What it lists follows `fzf`'s own walker: hidden files too, symbolic links followed, `.git`
+/// and `node_modules` left out, ignore files not read. It works in turns, so the list is usable
+/// while it is still going.
 namespace bite
 
 /// One read of a directory: about a thousand names between looks at the clock.
@@ -17,6 +18,8 @@ pub struct Files {
     /// and every other one ends in `/`, so a path is its directory and its name put together.
     priv dirs: Vec<std.bytes.Bytes> = [],
     priv next: u64 = 0,
+    /// The first this many of `dirs` were asked for by name.
+    priv roots: u64 = 0,
     /// The directory being read and its descriptor, `-1` between directories.
     priv dir: std.bytes.Bytes = std.bytes.Bytes.new(),
     priv fd: i32 = -1,
@@ -25,8 +28,27 @@ pub struct Files {
 }
 
 pub fn Files.here() -> Files {
-    let f: Files = Files { more: true }
+    let f: Files = Files { more: true, roots: 1 }
     f.dirs.push(std.bytes.Bytes.new())
+    f
+}
+
+/// Starts from each of `roots`; paths begin with the root as it was written, less any `./`.
+pub fn Files.under(roots: [str]) -> Files {
+    let f: Files = Files { more: true, roots: roots.len }
+    for r in roots {
+        let raw: Vec<u8> = std.bytes.of_str(r)
+        let b: [u8] = raw.view_of()
+        let at: u64 = 0
+        while at + 1 < b.len && b[at] == '.' && b[at + 1] == '/' {
+            at += 2
+            while at < b.len && b[at] == '/' { at += 1 }
+        }
+        let dir: std.bytes.Bytes = std.bytes.Bytes.new()
+        if !(at + 1 == b.len && b[at] == '.') { dir.push_bytes(b[at..b.len]) }
+        if dir.len() > 0 && dir.byte(dir.len() - 1) != '/' { dir.push_byte('/') }
+        f.dirs.push(dir)
+    }
     f
 }
 
@@ -34,7 +56,7 @@ pub fn Files.here() -> Files {
 pub fn Files.list(mut f: Files, mut out: std.bytes.Bytes, budget: u64) needs { std.os.Libc } {
     let until: u64 = std.perf.now_ns() + budget
     while f.more {
-        if f.fd < 0 { f.enter() } else { f.read_some(mut out) }
+        if f.fd < 0 { f.enter(mut out) } else { f.read_some(mut out) }
         if budget > 0 && std.perf.now_ns() >= until { return }
     }
 }
@@ -46,13 +68,22 @@ pub fn Files.close(mut f: Files) needs { std.os.Libc } {
     f.more = false
 }
 
-/// Opens the next directory. One that will not open is passed over, as `fzf` does.
-priv fn Files.enter(mut f: Files) needs { std.os.Libc } {
+/// Opens the next directory. One that will not open is passed over, as `fzf` does; a root that is
+/// a file is listed itself.
+priv fn Files.enter(mut f: Files, mut out: std.bytes.Bytes) needs { std.os.Libc } {
     if f.next >= f.dirs.len() { f.more = false; return }
     f.dir = std.mem.take(mut f.dirs[f.next])
     f.next += 1
     f.cur = std.os.DirCursor.new()
-    f.fd = try { std.os.DirFd.into_raw(std.os.DirFd.open_path_bytes(or_dot(f.dir.view_of()), true)?) } catch { std.os.Errno { .. } => -1 }
+    f.fd = try { std.os.DirFd.into_raw(std.os.DirFd.open_path_bytes(or_dot(f.dir.view_of()), true)?) } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOTDIR && f.next <= f.roots {
+                out.push_bytes(f.dir.view_of()[0..f.dir.len() - 1])
+                out.push_byte(0)
+            }
+            -1
+        },
+    }
 }
 
 /// Takes one chunk of names from the open directory, and closes it after the last.

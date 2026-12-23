@@ -53,7 +53,11 @@ One-shot `--filter` runs are 4 to 5 times faster at about half the memory. Repro
 - `--preview` fills in `{}`, `{+}` and `{q}`; fields such as `{1}` are refused for now. The pane
   shows colours but not images, and does not wrap. Ctrl-/ hides it without any `--bind`.
 - With nothing piped in it lists what `fzf` lists by default: hidden files too, links followed,
-  `.git` and `node_modules` left out. `FZF_DEFAULT_COMMAND` and the `--walker` flags are not read.
+  `.git` and `node_modules` left out. `FZF_DEFAULT_COMMAND`, `--walker` and `--walker-skip` are not
+  read.
+- `--walker-root DIR` lists files even when standard input is not a terminal, where `fzf` would read
+  standard input. In a script, say `bite --walker-root . -f QUERY`.
+- `--limit N` is an addition: `--filter` prints only the best N.
 - Not there yet: `--bind`, `--nth`, `--ansi`.
 
 ## Design

@@ -248,6 +248,31 @@ def without_input_it_picks_a_file():
     s.keys("Enter"); eq(s.end(), (0, b"sub/deep/b\n")); s.run_in(TREE, "-1 -q lines"); eq(s.end(), (0, b"two\nlines\n"))
     s.run_in(os.path.join(TREE, "empty")); until(lambda x: "0/0" in x, "empty"); s.keys("Escape"); eq(s.end(), (130, b""))
 
+def direct(folder, *a, **k):
+    r = subprocess.run([BITE, *a], cwd=folder, capture_output=True, timeout=5, **k); return r.returncode, r.stdout, r.stderr
+
+@test
+def walker_root_lists_files_without_waiting_for_input():
+    never, w = os.pipe()  # an input that stays open and silent, as an editor or an agent may leave it
+    def under(*a): rc, out, _ = direct(TREE, "-f", "", "--print0", *a, stdin=never); return rc, sorted(out.split(b"\0")[:-1])
+    try:
+        for dot in (".", "./", ".//."): eq(under("--walker-root", dot), (0, LISTED))
+        for one in ("sub", "sub/", "./sub"): eq(under("--walker-root=" + one), (0, [b"sub/deep/b"]))
+        eq(under("--walker-root", "sub", ".hid", "a.txt", "+i"), (0, [b".hid/h", b"a.txt", b"sub/deep/b"]))
+        eq(under("--walker-root", TREE + "/sub"), (0, [os.fsencode(TREE) + b"/sub/deep/b"])); eq(under("--walker-root", "missing"), (1, []))
+    finally: os.close(never); os.close(w)
+    s = Shell(); s.run("echo piped", f"--walker-root {TREE}/sub"); until(lambda x: "1/1" in x and "deep/b" in x, "files, not input"); s.keys("Escape"); s.end()
+
+@test
+def limit_prints_the_first_lines_of_the_full_answer():
+    lines = "".join(f"{i} {'x' * (i % 7)} item\n" for i in range(5000)).encode()
+    for more in ([], ["--no-sort"], ["--tac"], ["--scheme", "history"], ["--print-query"]):
+        for q in ("1", "", "tem 2"):
+            full = direct(TMP, "-f", q, *more, input=lines)[1].splitlines(True); head = "--print-query" in more
+            for n in (1, 10, 1024, 1500, 9999): eq(direct(TMP, "-f", q, "--limit", str(n), *more, input=lines)[:2], (0, b"".join(full[:n + head])))
+    eq(direct(TMP, "-f", "zz", "--limit", "3", input=lines)[:2], (1, b""))
+    for bad in (["--limit", "0", "-f", "a"], ["--limit", "x", "-f", "a"], ["--limit", "3"], ["--walker-root="]): rc, out, err = direct(TMP, *bad, input=b""); eq((rc, out), (2, b"")); assert bad[0].rstrip("=").encode() in err, err
+
 try:
     for t in tests:
         try: t(); print("ok  ", t.__name__)
