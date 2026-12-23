@@ -1,0 +1,161 @@
+/// The picker without a terminal. The property tests compare it with the obvious slow answer:
+/// however input arrives and whatever the window, the list is the full sort of every match.
+namespace bite
+
+priv fn picker_of(lines: str, query: str, move set: Settings) -> Picker needs { std.tasks.Tasks, std.sys.Clock } {
+    let p: Picker = Picker.start(move set, query)
+    p.text.push_str(lines)
+    p.eof = true
+    p.absorb()
+    let _ = p.refresh(0)
+    p
+}
+
+priv fn listed(p: Picker) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for h in p.rows { out.push_bytes(p.text.view_of()[h.start..hit_match_end(h)]); out.push_byte('|') }
+    out.to_str() ?? "?"
+}
+
+priv fn typed(mut p: Picker, s: str) needs { std.tasks.Tasks, std.sys.Clock } {
+    for c in s.chars() { let _ = p.on_key(c, 0, 1) }
+    let _ = p.refresh(0)
+}
+
+/// Random lines over a small alphabet, so queries hit often and ties are common.
+priv fn some_lines(mut random: std.Tape, most: u64) -> str {
+    let out: str = ""
+    for _ in 0..random.pick(most) {
+        for _ in 0..random.pick(9) {
+            let c: u64 = random.pick(6)
+            out.push(if c == 0 { "a" } else if c == 1 { "b" } else if c == 2 { "A" } else if c == 3 { "/" } else if c == 4 { "é" } else { "s" })
+        }
+        out.push("\n")
+    }
+    out
+}
+
+test "an empty query lists input order, and tac reverses it" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        assert listed(picker_of("c\na\nb\n", "", Settings {})) == "c|a|b|"
+        assert listed(picker_of("c\na\nb", "", Settings { tac: true })) == "b|a|c|"
+        assert picker_of("", "", Settings {}).total == 0
+        assert picker_of("\n\n", "", Settings {}).total == 2
+    }
+}
+
+test "history order keeps input order between equal scores" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        assert listed(picker_of("foo-long\nfoo\n", "foo", Settings {})) == "foo|foo-long|"
+        assert listed(picker_of("foo-long\nfoo\n", "foo", Settings { rank: .Index })) == "foo-long|foo|"
+    }
+}
+
+test "typing, erasing and moving the edit point" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let p: Picker = picker_of("naïve\nnative\n", "", Settings {})
+        typed(mut p, "naï")
+        assert p.query == "naï" && listed(p) == "naïve|"
+        let _ = p.on_key(terminal.KEY_BACKSPACE, 0, 1)
+        assert p.query == "na"
+        let _ = p.on_key('a', terminal.MOD_CTRL, 1)
+        let _ = p.on_key('d', terminal.MOD_CTRL, 1)
+        assert p.query == "a" && p.edit == 0
+        p.insert("x\ny")
+        assert p.query == "x ya"
+    }
+}
+
+test "marks print in the order made, and unmarking forgets" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let p: Picker = picker_of("1\n2\n3\n", "", Settings { multi: true })
+        p.step(2); p.toggle(); p.step(-2); p.toggle(); p.step(1); p.toggle(); p.toggle()
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert p.write_choice(false, 0, mut out)
+        assert std.bytes.eq(out.view_of(), b"3\x001\x00")
+    }
+}
+
+test "input in any pieces gives the same list as input at once" (seed: u64, mut random: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let text: str = some_lines(mut random, 40)
+        let queries: Vec<str> = ["", "a", "ab", "b a", "!b", "^a", "s$", "a | b", "é"]
+        let q: str = queries[random.pick(queries.len())].clone()
+        let set: Settings = Settings { tac: random.pick(2) == 1, sort: random.pick(4) != 0, rank: if random.pick(2) == 1 { .Index } else { .Length } }
+        let whole: Picker = picker_of(text, q, set)
+        let p: Picker = Picker.start(set, q)
+        let bytes: [u8] = text
+        let at: u64 = 0
+        while at < bytes.len {
+            let n: u64 = std.num.min(1 + random.pick(20), bytes.len - at)
+            p.text.push_bytes(bytes[at..at + n])
+            at += n
+            p.absorb()
+            if random.pick(2) == 1 { let _ = p.refresh(0) }
+        }
+        p.eof = true
+        p.absorb()
+        let _ = p.refresh(0)
+        assert listed(p) == listed(whole)
+        assert p.matched == whole.matched && p.total == whole.total
+    }
+}
+
+test "a narrow window holds the top of the full order" (seed: u64, mut random: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let text: str = some_lines(mut random, 60)
+        let set: Settings = Settings { tac: random.pick(2) == 1 }
+        let full: Picker = picker_of(text, "a", set)
+        let p: Picker = picker_of(text, "a", set)
+        p.window = 1 + random.pick(8)
+        p.forget_best()
+        p.rank_rows()
+        assert p.rows.len() == std.num.min(p.window, full.rows.len())
+        for i in 0..p.rows.len() { assert p.rows[i].start == full.rows[i].start }
+    }
+}
+
+test "no key sequence breaks the picker" (seed: u64, mut random: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let p: Picker = picker_of(some_lines(mut random, 30), "", Settings { multi: true })
+        let keys: Vec<u32> = [
+            terminal.KEY_UP, terminal.KEY_DOWN, terminal.KEY_LEFT, terminal.KEY_RIGHT, terminal.KEY_HOME, terminal.KEY_END,
+            terminal.KEY_PAGE_UP, terminal.KEY_PAGE_DOWN, terminal.KEY_BACKSPACE, terminal.KEY_DELETE, terminal.KEY_TAB, 'a', 'b', ' ', '!', 0xE9, 0x1F600,
+        ]
+        let ctrls: Vec<u32> = ['a', 'e', 'b', 'f', 'h', 'u', 'w', 'k', 'j', 'r']
+        for _ in 0..random.pick(60) {
+            if random.pick(4) == 0 { let _ = p.on_key(ctrls[random.pick(ctrls.len())], terminal.MOD_CTRL, 1) }
+            else { let _ = p.on_key(keys[random.pick(keys.len())], if random.pick(6) == 0 { terminal.MOD_ALT } else { 0 }, if random.pick(2) == 1 { 1 } else { -1 }) }
+            p.set_page(1 + random.pick(12))
+            if random.pick(2) == 1 { let _ = p.refresh(0) }
+            assert p.edit <= p.query.len() && p.query.is_char_boundary(p.edit)
+            assert p.rows.len() == 0 || (p.cursor < p.rows.len() && p.cursor >= p.top && p.cursor < p.top + p.page)
+            assert p.marks.len() == p.marked.len()
+        }
+    }
+}
+
+test "drawing never fails, whatever the size and text" (seed: u64, mut random: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let text: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _ in 0..random.pick(200) { text.push_byte(random.pick(256).to_u8()) }
+        let p: Picker = Picker.start(Settings { multi: true }, if random.pick(2) == 1 { "a" } else { "" })
+        p.text.push_bytes(text.view_of())
+        p.eof = true
+        p.absorb()
+        let k: Look = Look { layout: if random.pick(2) == 1 { .Up } else { .Down }, header: if random.pick(2) == 1 { "h\te" } else { "" }, mono: random.pick(2) == 1 }
+        let g: terminal.Grid = terminal.new_grid(1 + random.pick(30), 1 + random.pick(8))
+        p.set_page(g.rows)
+        let _ = p.refresh(0)
+        paint_frame(mut g, p, k)
+        assert terminal.verify_invariants(g)
+    }
+}
+
+test "arguments" {
+    assert read_args(["-m1", "-qfoo", "--height=40%", "--prompt", ""]) is .Run { args } && args.set.multi && args.select_one && args.query == "foo" && args.height == .Percent(40) && args.look.prompt == ""
+    assert read_args(["--height", "x"]) is .Bad { .. }
+    assert read_args(["--query"]) is .Bad { .. }
+    assert read_args(["--multi=3"]) is .Bad { .. }
+    assert read_args(["file.txt"]) is .Bad { .. }
+}

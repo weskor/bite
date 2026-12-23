@@ -1,0 +1,237 @@
+/// Drawing: the picker as cells. `paint_frame` is pure over a `terminal.Grid`, so tests read frames
+/// back without a terminal. Candidate text is hostile: escapes and control characters show as
+/// visible symbols and never reach the terminal raw.
+namespace bite
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Layout {
+    /// Prompt at the bottom, best match just above it (`fzf`'s default).
+    Up,
+    /// Prompt at the top, best match just below it (`--reverse`).
+    Down,
+}
+
+pub struct Look {
+    pub layout: Layout = .Up,
+    pub prompt: str = "> ",
+    pub header: str = "",
+    pub mono: bool = false,
+    pub light: bool = false,
+}
+
+/// Rows that are not the list: prompt, counts and an optional header.
+pub fn Look.chrome(k: Look) -> u64 { 2 + (if k.header.len() > 0 { 1 } else { 0 }) }
+
+/// How a row key moves: see `Picker.on_key`.
+pub fn Look.up_step(k: Look) -> i64 { if k.layout is .Up { 1 } else { -1 } }
+
+priv struct Inks {
+    priv text: terminal.Style,
+    priv faint: terminal.Style,
+    priv accent: terminal.Style,
+    priv hit: terminal.Style,
+    priv row: terminal.Style,
+    priv row_hit: terminal.Style,
+    priv edge: terminal.Style,
+    priv mark: terminal.Style,
+}
+
+priv fn style(fg: terminal.Color, bg: terminal.Color, attr: terminal.Attr) -> terminal.Style { terminal.Style { fg, bg, attr } }
+
+priv fn inks_of(k: Look) -> Inks {
+    let d: terminal.Color = terminal.Color.Default
+    let none: terminal.Attr = terminal.ATTR_NONE
+    let bold: terminal.Attr = terminal.ATTR_BOLD
+    if k.mono {
+        let rev: terminal.Attr = terminal.ATTR_REVERSE
+        let under: terminal.Attr = terminal.attr_with(bold, terminal.ATTR_UNDERLINE)
+        return Inks {
+            text: style(d, d, none), faint: style(d, d, terminal.ATTR_DIM), accent: style(d, d, bold), hit: style(d, d, under),
+            row: style(d, d, rev), row_hit: style(d, d, terminal.attr_with(rev, under)), edge: style(d, d, bold), mark: style(d, d, bold),
+        }
+    }
+    let red: u32 = if k.light { 0xB4232A } else { 0xF2545B }
+    let tint: terminal.Color = terminal.hex_color(if k.light { 0xE9E4E1 } else { 0x33292B })
+    let strong: terminal.Color = terminal.hex_color(if k.light { 0x1C1917 } else { 0xFAF7F5 })
+    let gold: terminal.Color = terminal.hex_color(if k.light { 0x8A5A00 } else { 0xE9B44C })
+    let grey: terminal.Color = terminal.hex_color(if k.light { 0x78716C } else { 0x8C8380 })
+    Inks {
+        text: style(d, d, none), faint: style(grey, d, none), accent: style(terminal.hex_color(red), d, bold),
+        hit: style(terminal.hex_color(red), d, bold), row: style(strong, tint, none),
+        row_hit: style(terminal.hex_color(red), tint, bold), edge: style(terminal.hex_color(red), tint, bold), mark: style(gold, d, bold),
+    }
+}
+
+/// One drawable piece of a candidate: its bytes in `Pieces.text`, its width, and whether it matched.
+@derive(Copy)
+priv struct Piece { priv from: u64, priv to: u64, priv cols: u64, priv hit: bool }
+
+priv struct Pieces { priv text: str, priv items: Vec<Piece> }
+
+priv const TAB_COLS: u64 = 8
+/// No terminal shows more of one line than this; longer candidates are cut before layout.
+priv const LINE_MAX_BYTES: u64 = 16_384
+
+/// Splits `line` into grapheme clusters ready to draw. `hits` are matched byte offsets, ascending.
+priv fn pieces_of(line: [u8], hits: [u64]) -> Pieces {
+    let out: str = ""
+    let items: Vec<Piece> = []
+    let col: u64 = 0
+    let i: u64 = 0
+    let k: u64 = 0
+    let lim: u64 = std.num.min(line.len, LINE_MAX_BYTES)
+    // Text up to the next byte that needs replacing is laid out cluster by cluster.
+    while i < lim {
+        let b: u8 = line[i]
+        let step: u64 = 1
+        let sub: str = ""
+        let bad: bool = true
+        if b == '\t' { for _ in 0..(TAB_COLS - col % TAB_COLS) { sub.push(" ") } }
+        else if b == 0x1B { sub.push("␛") }
+        else if b == '\n' { sub.push("␊") }
+        else if b < 0x20 || b == 0x7F { sub.push("·") }
+        else if b < 0x80 { bad = false }
+        else {
+            match (try std.bytes.decode_utf8_at(line, i)) {
+                .Ok(d) => {
+                    step = d.len
+                    // C1 controls and bidirectional overrides can reorder or drive the terminal.
+                    if d.c < 0xA0 || (d.c >= 0x202A && d.c <= 0x202E) || (d.c >= 0x2066 && d.c <= 0x2069) { sub.push("·") } else { bad = false }
+                },
+                .Err(_) => sub.push("\u{FFFD}"),
+            }
+        }
+        if !bad {
+            sub = std.bytes.to_str(line[i..i + step]) ?? "\u{FFFD}"
+        }
+        let hit: bool = false
+        while k < hits.len && hits[k] < i + step { if hits[k] >= i { hit = true }; k += 1 }
+        let from: u64 = out.len()
+        out.push(sub)
+        let cols: u64 = ui.tokens.str_width_with(sub, ui.tokens.WidthMethod.Unicode)
+        if cols == 0 && items.len() > 0 && !bad {
+            // A combining mark or joiner belongs to the piece before it.
+            let last: u64 = items.len() - 1
+            items[last].to = out.len()
+            items[last].hit = items[last].hit || hit
+        } else {
+            items.push(Piece { from, to: out.len(), cols, hit })
+        }
+        col += cols
+        i += step
+    }
+    Pieces { text: out, items }
+}
+
+/// Draws one candidate in `width` cells from `x`, scrolled so the last match stays in view.
+priv fn paint_line(mut g: terminal.Grid, x0: u64, y: u64, width: u64, ps: Pieces, plain: terminal.Style, lit: terminal.Style, faint: terminal.Style) {
+    let total: u64 = 0
+    let last_hit_end: u64 = 0
+    for p in ps.items { total += p.cols; if p.hit { last_hit_end = total } }
+    let skip: u64 = 0
+    if total > width && width > 6 && last_hit_end + 4 > width {
+        skip = std.num.min(last_hit_end + 4, total) - width + 2
+    }
+    let x: u64 = x0
+    let stop: u64 = x0 + width
+    if skip > 0 { x = terminal.put_str(mut g, x, y, "··", faint) }
+    let at: u64 = 0
+    let left: u64 = total
+    for p in ps.items {
+        let here: u64 = at
+        at += p.cols
+        if here < skip { left = total - at; continue }
+        // Leave room for the ellipsis unless everything that remains fits.
+        if x + left > stop && x + p.cols + 2 > stop {
+            let _ = terminal.put_str_clipped(mut g, x, y, stop - x, "··", faint)
+            return
+        }
+        x = terminal.put_str(mut g, x, y, ps.text[p.from..p.to], if p.hit { lit } else { plain })
+        left -= p.cols
+    }
+}
+
+/// Scratch space for highlighting, reused across the rows of a frame.
+priv struct Paintbrush { priv m: fuzzy.Matcher, priv pos: Vec<u64> }
+
+/// Fills `b.pos` with the matched byte offsets in `line`, ascending.
+priv fn find_hits(mut b: Paintbrush, p: Picker, line: [u8]) {
+    b.pos.clear()
+    if p.blank || line.len == 0 { return }
+    let plan: QueryPlan = compile_query(p.query, p.set.mode, p.set.sep, line, p.set.exact)
+    if plan.impossible { return }
+    let slots: Vec<fuzzy.AnchorSlot> = prepare_anchor_slots(plan)
+    fill_paint_positions(mut b.m, plan.groups.view_of(), plan.specs.view_of(), slots.view_of(), plan.raw.view_of(), line, mut b.pos)
+    b.pos.sort_unstable()
+}
+
+/// The counts beside the list: `matched/total`, marks, and what is still going on.
+pub fn status_text(p: Picker) -> str {
+    let s: str = "${p.matched}/${p.total}"
+    if p.marks.len() > 0 { s.push(" (${p.marks.len()})") }
+    if !p.set.sort { s.push(" -S") }
+    if p.behind() { s.push(" (${p.progress()}%)") }
+    if !p.eof { s.push(" …") }
+    s
+}
+
+/// Paints a whole frame over a cleared grid.
+pub fn paint_frame(mut g: terminal.Grid, p: Picker, k: Look) {
+    let w: u64 = g.cols
+    let h: u64 = g.rows
+    if w < 4 || h < 1 { return }
+    let ink: Inks = inks_of(k)
+    let up: bool = k.layout is .Up
+    paint_prompt(mut g, row_y(up, h, 0), p, k, ink)
+    if h < 2 { return }
+    let info_y: u64 = row_y(up, h, 1)
+    let x: u64 = terminal.put_str_clipped(mut g, 2, info_y, w - 2, status_text(p), ink.faint) + 1
+    if x < w { terminal.hline(mut g, x, info_y, w - x, terminal.Border.Single, ink.faint) }
+    let first: u64 = 2
+    if k.header.len() > 0 && h > 2 {
+        let ps: Pieces = pieces_of(k.header, [])
+        paint_line(mut g, 2, row_y(up, h, 2), w - 2, ps, ink.faint, ink.faint, ink.faint)
+        first = 3
+    }
+    let brush: Paintbrush = Paintbrush { m: fuzzy.Matcher.new(p.set.mode), pos: [] }
+    let shown: u64 = 0
+    while first + shown < h && p.top + shown < p.rows.len() {
+        let i: u64 = p.top + shown
+        paint_row(mut g, row_y(up, h, first + shown), p, p.rows[i], i == p.cursor, mut brush, ink)
+        shown += 1
+    }
+}
+
+/// The grid row of the `n`th line counted from the prompt.
+priv fn row_y(up: bool, h: u64, n: u64) -> u64 { if up { h - 1 - n } else { n } }
+
+priv fn paint_row(mut g: terminal.Grid, y: u64, p: Picker, r: fuzzy.ScanHit, on: bool, mut b: Paintbrush, ink: Inks) {
+    let line: [u8] = p.text.view_of()[r.start..hit_match_end(r)]
+    find_hits(mut b, p, line)
+    if on { for x in 0..g.cols { terminal.put_char(mut g, x, y, std.text.Char(' '), ink.row) } }
+    if on { let _ = terminal.put_str(mut g, 0, y, "▌", ink.edge) }
+    if p.is_marked(r) { let _ = terminal.put_str(mut g, 1, y, "┃", terminal.Style { fg: ink.mark.fg, bg: if on { ink.row.bg } else { ink.mark.bg }, attr: ink.mark.attr }) }
+    let ps: Pieces = pieces_of(line, b.pos.view_of())
+    paint_line(mut g, 2, y, g.cols - 2, ps, if on { ink.row } else { ink.text }, if on { ink.row_hit } else { ink.hit }, if on { ink.row } else { ink.faint })
+}
+
+/// The prompt, the query scrolled to keep the edit point in view, and a block cursor on it.
+priv fn paint_prompt(mut g: terminal.Grid, y: u64, p: Picker, k: Look, ink: Inks) {
+    let w: u64 = g.cols
+    let x0: u64 = terminal.put_str_clipped(mut g, 0, y, w / 2, k.prompt, ink.accent)
+    let room: u64 = w - x0 - 1
+    let method: ui.tokens.WidthMethod = ui.tokens.WidthMethod.Unicode
+    let from: u64 = 0
+    while from < p.edit && ui.tokens.str_width_range_with(p.query, from, p.edit, method, 1) > room { from = next_char(p.query, from) }
+    let strong: terminal.Style = terminal.Style { fg: ink.text.fg, bg: ink.text.bg, attr: terminal.ATTR_BOLD }
+    let cx: u64 = terminal.put_str_range(mut g, x0, y, room, p.query, from, p.edit, strong)
+    let after: u64 = next_char(p.query, p.edit)
+    let block: terminal.Style = terminal.Style { fg: ink.text.fg, bg: ink.text.bg, attr: terminal.ATTR_REVERSE }
+    if cx >= w { return }
+    if p.edit < p.query.len() {
+        let x: u64 = terminal.put_str_range(mut g, cx, y, w - cx, p.query, p.edit, after, block)
+        if x < w { let _ = terminal.put_str_range(mut g, x, y, w - x, p.query, after, p.query.len(), strong) }
+    } else {
+        terminal.put_char(mut g, cx, y, std.text.Char(' '), block)
+    }
+}

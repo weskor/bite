@@ -1,0 +1,191 @@
+/// The interactive session: one loop that waits on the keyboard (`/dev/tty`) and the candidate
+/// stream (standard input) together, so the list is usable while input is still arriving.
+namespace bite
+
+/// How long one turn may keep reading a fast producer before it looks at the keyboard again.
+priv const READ_SLICE_NS: u64 = 12_000_000
+/// Frames while input streams in; keys always draw at once.
+priv const STREAM_FRAME_NS: u64 = 50_000_000
+/// How long one turn scores before it looks at the keyboard again.
+priv const SCORE_TURN_NS: u64 = 12_000_000
+priv const INTERRUPTED: u8 = 130
+
+pub enum Outcome {
+    /// Write `out` to standard output and exit with `code`.
+    Done { code: u8, out: std.bytes.Bytes },
+    /// No terminal to draw on; `why` says what failed.
+    NoTerminal { why: str },
+}
+
+/// Lines a `--height` value asks for on a terminal `rows` high; `0` means the whole screen.
+pub fn height_rows(spec: Height, rows: u64) -> u64 {
+    let want: u64 = match spec {
+        .Full => return 0,
+        .Lines(n) => n,
+        .Percent(n) => rows * n / 100,
+    }
+    if want >= rows { 0 } else { std.num.max(want, 4) }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Height { Full, Lines(u64), Percent(u64) }
+
+/// Reads everything already waiting on standard input, for at most `READ_SLICE_NS`.
+/// `false` at end of input.
+priv fn read_ready(mut p: Picker, wch: terminal.WakeChannel) -> bool needs { std.sys.Stdio, terminal.TermWakeCtlSys, std.os.Libc } {
+    let until: u64 = std.perf.now_ns() + READ_SLICE_NS
+    loop {
+        let got: u64 = try { std.sys.Stdio.read_in(mut p.text)? } catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { return false }
+        if std.perf.now_ns() >= until { return true }
+        if (wch.wait(-1, 0, 0) & terminal.WAIT_EXTRA) == 0 { return true }
+    }
+}
+
+/// Reads all of standard input, for the modes that must see everything before deciding.
+pub fn read_everything(mut p: Picker) needs { std.sys.Stdio } {
+    loop {
+        let got: u64 = try { std.sys.Stdio.read_in(mut p.text)? } catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { break }
+    }
+    p.eof = true
+    p.absorb()
+}
+
+priv fn draw(mut rt: tui.Runtime<u8>, p: Picker, k: Look, now: u64) {
+    let _ = rt.render_with_canvas(now, |mut v| {
+        v.col(.fill()) { v => v.canvas("bite") }
+    }, |_d: tui.engine.Decl, _l: tui.engine.Laid, mut g: terminal.Grid| -> () {
+        terminal.clear(mut g)
+        paint_frame(mut g, p, k)
+    })
+}
+
+/// Applies one decoded event. A window size only marks the page stale; the loop refits it.
+priv fn apply_event(mut p: Picker, mut k: Look, ev: terminal.Event, rx: [u8]) -> Act {
+    match ev {
+        terminal.Event.Key { code, mods, kind, .. } => if kind == terminal.KEY_RELEASE { .Stay } else { p.on_key(code, mods, k.up_step()) },
+        terminal.Event.Paste { span } => {
+            let s: str = std.bytes.to_str(rx[span.off..span.off + span.len]) ?? ""
+            p.insert(s.trim())
+            .Redraw
+        },
+        terminal.Event.Mouse { kind, .. } => {
+            if kind == terminal.MOUSE_SCROLL_UP { p.step(k.up_step() * 3); .Redraw }
+            else if kind == terminal.MOUSE_SCROLL_DOWN { p.step(-(k.up_step() * 3)); .Redraw }
+            else { .Stay }
+        },
+        terminal.Event.Background { light, .. } => { k.light = light; .Redraw },
+        terminal.Event.Resize { .. } => .Redraw,
+        _ => .Stay,
+    }
+}
+
+/// Runs the picker on `/dev/tty` until a choice or an abort. Standard output stays untouched, so
+/// `$(bite)` captures only the choice.
+pub fn run_picker(mut p: Picker, mut k: Look, height: Height, print_query: bool, end: u8) -> Outcome
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup }
+{
+    let tty: std.os.Fd = try { std.sys.Fs.open("/dev/tty", .ReadWrite)? } catch {
+        std.sys.IoError { kind, .. } => return .NoTerminal { why: "$kind" },
+    }
+    let fd: i32 = std.os.into_raw(move tty)
+    let rows: u64 = tty_rows(fd)
+    let inline: u64 = height_rows(height, rows)
+    let host: terminal.Host = terminal.host_open_fds(fd, fd, terminal.HostOptions { mouse: false, inline: inline.to_u16() })
+    if !host.is_tty() {
+        let code: i32 = host.status()
+        let _ = terminal.Host.close(move host)
+        return .NoTerminal { why: "errno $code" }
+    }
+    let wch: terminal.WakeChannel = terminal.WakeChannel.open()
+    let ws: terminal.Winsize = host.size()
+    let caps: terminal.Caps = terminal.caps_from_env()
+    k.mono = caps.color == terminal.ColorDepth.Mono
+    let cfg: tui.RunConfig = tui.RunConfig { alt_screen: inline == 0, inline_rows: inline.to_u16(), mouse: false }
+    let rt: tui.Runtime<u8> = tui.Runtime.new<u8>(ws.ws_col, ws.ws_row, ui.tokens.Theme.Dark, caps, cfg)
+    rt.note_host_size(ws)
+    let events: Vec<terminal.Event> = Vec.with_capacity(32)
+    let buf: [u8; 4096] = [0u8; 4096]
+    let dirty: bool = true
+    let fresh: bool = false
+    let next_stream_frame: u64 = 0
+    let act: Act = loop {
+        if !host.is_tty() { break Act.Abort }
+        if rt.modes.want != 0u8 { if !host.apply(mut rt.modes) { break Act.Abort } }
+        let now: u64 = host.now()
+        if dirty { p.set_page(rt.rows.to_u64() - std.num.min(rt.rows.to_u64(), k.chrome())) }
+        if p.behind() || (p.rows_stale && now >= next_stream_frame) {
+            if p.refresh(SCORE_TURN_NS) { fresh = true }
+        }
+        if dirty || (fresh && (!p.rows_stale || host.now() >= next_stream_frame)) {
+            draw(mut rt, p, k, host.now())
+            if !rt.flush(mut host) { break Act.Abort }
+            dirty = false
+            fresh = false
+            next_stream_frame = host.now() + STREAM_FRAME_NS
+        }
+        let due: u64 = rt.keys.deadline
+        if p.behind() { due = 1 }
+        else if (p.rows_stale || fresh) && (due == 0 || next_stream_frame < due) { due = next_stream_frame }
+        let left: i64 = if due == 0 { -1i64 } else { let t: u64 = host.now(); if due <= t { 0i64 } else { (due - t).to_i64() } }
+        host.sync_input_deadline(rt.keys.deadline)
+        let ready: i32 = wch.wait_host(mut host, if p.eof { -1 } else { 0 }, left)
+        if ready < 0 { break Act.Abort }
+        if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 {
+            let size: terminal.Winsize = host.size()
+            rt.resize(size.ws_col, size.ws_row)
+            dirty = true
+        }
+        if (ready & terminal.WAIT_EXTRA) != 0 {
+            if !read_ready(mut p, wch) { p.eof = true; dirty = true }
+            p.absorb()
+        }
+        // Keys last, so a burst of typing is answered with one refresh. An empty step lets the
+        // decoder settle a lone Escape once its deadline passes.
+        let got: i64 = if (ready & terminal.WAIT_INPUT) != 0 { host.read(host.now() + 1, mut buf) } else { 0 }
+        if got == -1 { break Act.Abort }
+        let is_report: bool = got > 0 && host.last_read_was_report()
+        events.clear()
+        let slice: [u8] = buf[0..(if got > 0 { got.to_u64() } else { 0 })]
+        rt.step_host_bytes(slice, is_report, host.now(), mut events)
+        let end_act: Act = .Stay
+        for i in 0..events.len() {
+            let ev: terminal.Event = events[i]
+            let _ = rt.route_event(ev)
+            match apply_event(mut p, mut k, ev, rt.rx.view_of()) {
+                .Stay => (),
+                .Redraw => dirty = true,
+                a => { end_act = a; break },
+            }
+        }
+        if !(end_act is .Stay) { break end_act }
+        if rt.is_dirty() { dirty = true }
+    }
+    // Accept what is on screen for the query as typed, even if its last keys were not drawn yet.
+    if act is .Accept { let _ = p.refresh(0) }
+    let drawn: u64 = host.inline_rows().to_u64()
+    let _ = terminal.Host.close(move host)
+    terminal.WakeChannel.close(move wch)
+    let back: std.os.Fd = std.os.from_raw(fd)
+    if drawn > 0 {
+        // The host leaves the cursor under its rows; hand them back to the shell instead.
+        let wipe: str = "\u{1b}[${drawn}A\r\u{1b}[J"
+        let _ = try { std.sys.Fs.write_all(back, wipe)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let _ = try { std.sys.Fs.close(move back)?; true } catch { std.sys.IoError { .. } => false }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if act is .Accept {
+        let any: bool = p.write_choice(print_query, end, mut out)
+        return .Done { code: if any { 0 } else { 1 }, out }
+    }
+    .Done { code: INTERRUPTED, out }
+}
+
+/// The terminal's height, or 24 when it will not say.
+priv fn tty_rows(fd: i32) -> u64 needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let probe: terminal.Host = terminal.Host.from_fds(fd, fd)
+    let n: u64 = probe.size().ws_row.to_u64()
+    let _ = terminal.Host.close(move probe)
+    if n == 0 { 24 } else { n }
+}

@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Drives the built binary in a real terminal (tmux) and checks screen, output and exit code.
+Usage: tests/e2e.py [path/to/bite]"""
+import os, re, shlex, subprocess, sys, tempfile, time
+
+BITE = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./bite")
+SOCK = f"bite-e2e-{os.getpid()}"
+TMP = tempfile.mkdtemp()
+fails = 0
+
+def tmux(*a, **k):
+    return subprocess.run(["tmux", "-L", SOCK, "-f", "/dev/null", *a], capture_output=True, text=True, **k).stdout
+
+def screen(): return tmux("capture-pane", "-p", "-t", "t")
+
+def until(pred, what, limit=6.0):
+    end = time.time() + limit
+    while time.time() < end:
+        s = screen()
+        if pred(s): return s
+        time.sleep(0.03)
+    raise AssertionError(f"timed out waiting for {what}; screen was:\n{screen()}")
+
+class Shell:
+    made = 0
+    def __init__(self, cols=80, rows=16):
+        # A server of its own: reusing a socket races the old server's exit.
+        global SOCK
+        tmux("kill-server"); Shell.made += 1; SOCK = f"bite-e2e-{os.getpid()}-{Shell.made}"
+        tmux("new-session", "-d", "-s", "t", "-x", str(cols), "-y", str(rows), "env PS1='$ ' bash --norc --noprofile")
+        until(lambda s: "$" in s, "prompt")
+    def run(self, src, args=""):
+        self.out = os.path.join(TMP, "out"); self.rc = os.path.join(TMP, "rc")
+        for f in (self.out, self.rc):
+            if os.path.exists(f): os.remove(f)
+        sc = os.path.join(TMP, "go.sh")
+        open(sc, "w").write(f"echo above\n{BITE} {args} < <({src}) > {self.out}\necho $? > {self.rc}.tmp; mv {self.rc}.tmp {self.rc}\n")
+        tmux("send-keys", "-t", "t", f"clear; bash {sc}", "Enter")
+    def keys(self, *k): tmux("send-keys", "-t", "t", *k)
+    def text(self, s): tmux("send-keys", "-t", "t", "-l", s)
+    def end(self, limit=6.0):
+        t = time.time() + limit
+        while time.time() < t:
+            if os.path.exists(self.rc): return int(open(self.rc).read()), open(self.out, "rb").read()
+            time.sleep(0.02)
+        raise AssertionError("did not exit; screen was:\n" + screen())
+
+tests = []
+def test(f): tests.append(f); return f
+def eq(a, b): assert a == b, f"{a!r} != {b!r}"
+
+@test
+def picks_the_best_match_with_enter():
+    s = Shell(); s.run("printf 'apple\\nbanana\\ncherry\\n'"); until(lambda x: "3/3" in x, "count")
+    s.text("ban"); until(lambda x: "1/3" in x, "filter"); s.keys("Enter"); eq(s.end(), (0, b"banana\n"))
+
+@test
+def escape_and_ctrl_c_exit_130_and_print_nothing():
+    for k in ("Escape", "C-c", "C-g"):
+        s = Shell(); s.run("seq 3"); until(lambda x: "3/3" in x, "count"); s.keys(k); eq(s.end(), (130, b""))
+
+@test
+def enter_with_no_match_exits_1():
+    s = Shell(); s.run("seq 3"); until(lambda x: "3/3" in x, "count"); s.text("zz"); until(lambda x: "0/3" in x, "none")
+    s.keys("Enter"); eq(s.end(), (1, b""))
+
+@test
+def query_editing_keys():
+    s = Shell(); s.run("printf 'foo bar\\n'", "--print-query"); until(lambda x: "1/1" in x, "count")
+    s.text("one two"); s.keys("C-w"); s.text("x"); s.keys("C-a"); s.text("A"); s.keys("C-e", "C-h", "Left", "DC"); s.text("Z")
+    until(lambda x: "> AoneZ" in x, "edited query"); s.keys("C-u"); s.keys("Enter"); eq(s.end(), (0, b"\nfoo bar\n"))
+
+@test
+def multi_keeps_marking_order():
+    s = Shell(); s.run("seq 5", "-m --reverse"); until(lambda x: "5/5" in x, "count")
+    s.keys("Down", "Down", "Tab", "Up", "Up", "BTab"); until(lambda x: "(2)" in x, "two marks"); s.keys("Enter")
+    eq(s.end(), (0, b"3\n2\n"))
+
+@test
+def marks_survive_a_new_query():
+    s = Shell(); s.run("seq 20", "-m --reverse"); until(lambda x: "20/20" in x, "count")
+    s.keys("Tab"); s.text("17"); until(lambda x: "1/20 (1)" in x, "filter"); s.keys("Tab", "Enter"); eq(s.end(), (0, b"1\n17\n"))
+
+@test
+def height_leaves_the_shell_as_it_was():
+    s = Shell(); s.run("seq 100", "--height 6"); x = until(lambda x: "100/100" in x, "count")
+    assert "above" in x, "what was above should stay visible:\n" + x
+    s.keys("Enter"); eq(s.end(), (0, b"1\n")); time.sleep(.2); x = screen()
+    assert "100/100" not in x and "above" in x and x.rstrip().endswith("$"), "picker rows left behind:\n" + x
+
+@test
+def height_at_the_bottom_of_the_screen():
+    s = Shell(); s.keys("seq 40", "Enter"); time.sleep(.2)
+    sc = "seq 100 | " + BITE + " --height 40% > /dev/null"; s.text(sc); s.keys("Enter")
+    until(lambda x: "100/100" in x, "count"); s.keys("Escape"); time.sleep(.3); x = screen()
+    assert "100/100" not in x and "40" in x, "bad cleanup:\n" + x
+
+@test
+def usable_while_input_is_still_arriving():
+    s = Shell(); s.run("(seq 50; sleep 30; echo late)"); until(lambda x: "50/50 …" in x, "partial count")
+    s.text("49"); until(lambda x: "1/50" in x, "filter mid-stream"); s.keys("Enter"); eq(s.end(3)[1], b"49\n")
+
+@test
+def endless_input_does_not_block_typing():
+    s = Shell(); s.run("yes needle-in-hay"); until(lambda x: "…" in x, "stream"); time.sleep(1)
+    s.text("nih"); until(lambda x: "> nih" in x, "typing", 4); s.keys("Escape"); eq(s.end(5)[0], 130)
+
+@test
+def late_lines_join_the_current_query():
+    s = Shell(); s.run("(echo aa1; sleep 1; echo aa2; echo zz)"); s.text("aa"); until(lambda x: "2/3" in x, "late match"); s.keys("Escape"); s.end()
+
+@test
+def hostile_text_never_reaches_the_terminal():
+    s = Shell(); s.run(r"printf 'a\033[31mred\033]0;pwned\007\nbad\377utf\na\tb\n\n'"); x = until(lambda x: "4/4" in x, "count")
+    assert "␛[31mred" in x, x
+    s.text("bad"); until(lambda x: "1/4" in x, "filter"); s.keys("Enter"); eq(s.end(), (0, b"bad\xffutf\n"))
+    assert "pwned" not in tmux("display-message", "-p", "-t", "t", "#{pane_title}")
+
+@test
+def wide_characters_and_emoji():
+    s = Shell(40, 10); s.run("printf '日本語テスト日本語テスト日本語テスト日本語テスト\\n👩‍👩‍👧 family\\ncafé\\n'"); until(lambda x: "3/3" in x, "count")
+    s.text("café"); until(lambda x: "1/3" in x, "accent"); s.keys("Enter"); eq(s.end(), (0, "café\n".encode()))
+
+@test
+def long_lines_scroll_to_the_match():
+    s = Shell(); s.run("python3 -c \"print('x'*300+'needle'+'y'*300)\""); until(lambda x: "1/1" in x, "count")
+    s.text("needle"); until(lambda x: re.search(r"··x+needley*··", x), "match in view"); s.keys("Escape"); s.end()
+
+@test
+def scrolls_past_the_ranked_window():
+    s = Shell(); s.run("seq 5000", "--reverse"); until(lambda x: "5000/5000" in x, "count")
+    for _ in range(130): s.keys("NPage")
+    s.keys("Enter"); rc, out = s.end(); assert int(out) > 1100, out
+
+@test
+def resize_redraws():
+    s = Shell(80, 16); s.run("seq 100"); until(lambda x: "100/100" in x, "count")
+    tmux("resize-window", "-t", "t", "-x", "50", "-y", "10"); until(lambda x: len(x.rstrip("\n").split("\n")) <= 10 and "100/100" in x, "refit")
+    s.keys("Enter"); eq(s.end(), (0, b"1\n"))
+
+@test
+def tiny_terminals_do_not_crash():
+    for c, r in ((5, 2), (10, 3), (3, 1)):
+        s = Shell(c, r); s.run("seq 100"); time.sleep(.5); s.text("1"); s.keys("Enter"); eq(s.end()[0], 0)
+
+@test
+def select_1_and_exit_0():
+    s = Shell(); s.run("seq 20", "-1 -q 17"); eq(s.end(), (0, b"17\n")); s.run("seq 20", "-0 -q zz"); eq(s.end(), (1, b""))
+
+@test
+def read0_keeps_newlines():
+    s = Shell(); s.run(r"printf 'one\ntwo\0three\0'", "--read0 --print0"); until(lambda x: "one␊two" in x, "symbol"); s.text("two"); s.keys("Enter"); eq(s.end(), (0, b"one\ntwo\0"))
+
+@test
+def toggling_sort():
+    s = Shell(); s.run("printf 'a-long-foo\\nfoo\\n'", "--reverse"); s.text("foo"); until(lambda x: "2/2" in x, "count")
+    s.keys("C-r"); until(lambda x: "-S" in x, "unsorted"); s.keys("Enter"); eq(s.end(), (0, b"a-long-foo\n"))
+
+@test
+def empty_input():
+    s = Shell(); s.run("true"); until(lambda x: "0/0" in x, "count"); s.keys("Enter"); eq(s.end(), (1, b""))
+
+@test
+def pasted_text_lands_in_the_query():
+    s = Shell(); s.run("seq 3", "--print-query"); until(lambda x: "3/3" in x, "count")
+    tmux("set-buffer", "hello\nworld"); tmux("paste-buffer", "-p", "-t", "t"); until(lambda x: "> hello world" in x, "paste"); s.keys("Enter"); eq(s.end(), (1, b"hello world\n"))
+
+try:
+    for t in tests:
+        try: t(); print("ok  ", t.__name__)
+        except AssertionError as e: fails += 1; print("FAIL", t.__name__, "\n     ", str(e).replace("\n", "\n      "))
+finally: tmux("kill-server")
+print(f"{len(tests) - fails}/{len(tests)} passed"); sys.exit(1 if fails else 0)

@@ -1,0 +1,13 @@
+/// `bite`: an interactive fuzzy picker. Pipe lines in, choose, get your choice on stdout.
+Package {
+    name: "bite"
+    version: "0.1.0"
+    entry: "bite.main"
+    deps: [
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: [] }
+}

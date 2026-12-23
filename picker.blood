@@ -1,0 +1,445 @@
+/// The picker's state, free of any terminal: candidates in one byte buffer, the matches for the
+/// current query, the ranked rows on show, the cursor, and what is marked. `Picker.on_key` turns
+/// a key into an `Act`; `Picker.refresh` brings the matches up to date. Tests drive it headless.
+namespace bite
+
+/// Ranked rows kept at first. Scrolling near the end widens the window by `WINDOW_GROWTH`, so a
+/// million matches never have to be fully sorted just to show forty of them.
+priv const WINDOW_INIT: u64 = 1_024
+priv const WINDOW_GROWTH: u64 = 8
+/// Below this many new bytes one thread is faster than splitting the work.
+priv const PARALLEL_MIN_BYTES: u64 = 1_048_576
+/// Bytes scored between looks at the keyboard: a few milliseconds of work.
+priv const SLICE_BYTES: u64 = 8_388_608
+/// A search still running after this long shows what it has so far.
+priv const SHOW_PARTIAL_NS: u64 = 80_000_000
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Act { Stay, Redraw, Accept, Abort }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Rank {
+    /// Score, then shorter line, then input order (`fzf`'s default).
+    Length,
+    /// Score, then input order (`--scheme=history`, `--tiebreak=index`).
+    Index,
+}
+
+@derive(Copy)
+pub struct Settings {
+    pub multi: bool = false,
+    pub exact: bool = false,
+    pub mode: fuzzy.CaseMode = .Smart,
+    pub sort: bool = true,
+    pub tac: bool = false,
+    pub rank: Rank = .Length,
+    pub sep: u8 = '\n',
+    pub threads: u64 = 8,
+}
+
+pub struct Picker {
+    set: Settings,
+    text: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Input has ended, so an unterminated last line is a candidate too.
+    eof: bool = false,
+    /// Complete candidates end here, and `total` counts them.
+    ready: u64 = 0,
+    total: u64 = 0,
+    query: str = "",
+    /// Byte offset of the edit point in `query`.
+    edit: u64 = 0,
+    /// Every match for `query` in `text[..scored]`, unordered. Unused while the query is empty.
+    hits: Vec<fuzzy.ScanHit> = [],
+    scored: u64 = 0,
+    blank: bool = true,
+    matched: u64 = 0,
+    /// The best `rows.len()` of the matches, in display order.
+    rows: Vec<fuzzy.ScanHit> = [],
+    window: u64 = WINDOW_INIT,
+    /// A heap of the best `window` among `hits[..folded]`; `rows` is this, ordered.
+    best: Vec<fuzzy.ScanHit> = [],
+    folded: u64 = 0,
+    /// When the current query began.
+    since: u64 = 0,
+    cursor: u64 = 0,
+    top: u64 = 0,
+    page: u64 = 10,
+    marks: Vec<fuzzy.ScanHit> = [],
+    marked: Set<u64> = Set.new(),
+    query_stale: bool = true,
+    rows_stale: bool = true,
+}
+
+pub fn Picker.start(move set: Settings, query: str) -> Picker {
+    Picker { set, query: query.clone(), edit: query.len() }
+}
+
+// ── candidates ──────────────────────────────────────────────────────────────────────────────
+
+/// Counts what arrived since the last call; call it after bytes land in `text` or at the end.
+pub fn Picker.absorb(mut p: Picker) {
+    let n: u64 = p.text.len()
+    let end: u64 = if p.eof { n } else { last_sep_end(p.text.view_of(), p.ready, p.set.sep) }
+    if end <= p.ready { return }
+    let part: [u8] = p.text.view_of()[p.ready..end]
+    p.total += std.bytes.count_byte(part, p.set.sep) + (if part[part.len - 1] == p.set.sep { 0 } else { 1 })
+    p.ready = end
+    p.rows_stale = true
+}
+
+/// One past the last `sep` in `text[from..]`, or `from` when there is none.
+priv fn last_sep_end(text: [u8], from: u64, sep: u8) -> u64 {
+    let at: u64 = text.len
+    while at > from { if text[at - 1] == sep { return at }; at -= 1 }
+    from
+}
+
+// ── matching ────────────────────────────────────────────────────────────────────────────────
+
+/// Works toward an up-to-date list for about `budget` nanoseconds (`0`: until it is done), and
+/// reports whether the list changed. Only candidates not yet seen by this query are scored. While
+/// a search is young the previous list stays up, so fast typing never flickers.
+pub fn Picker.refresh(mut p: Picker, budget: u64) -> bool needs { std.tasks.Tasks, std.sys.Clock } {
+    let began: u64 = std.sys.Clock.now()
+    if p.query_stale {
+        p.hits.clear()
+        p.scored = 0
+        p.window = WINDOW_INIT
+        p.forget_best()
+        p.cursor = 0
+        p.top = 0
+        p.since = began
+        p.blank = parse_is_blank(p.query, p.set.exact)
+        p.query_stale = false
+        p.rows_stale = true
+    }
+    if !p.rows_stale { return false }
+    if p.blank { p.scored = p.ready }
+    while p.scored < p.ready {
+        p.score_slice()
+        if budget > 0 && std.sys.Clock.now() >= began + budget { break }
+    }
+    if p.behind() && budget > 0 && std.sys.Clock.now() < p.since + SHOW_PARTIAL_NS { return false }
+    p.matched = if p.blank { p.total } else { p.hits.len() }
+    p.rank_rows()
+    p.rows_stale = p.behind()
+    p.clamp()
+    true
+}
+
+/// Whether candidates are still waiting to be scored for the current query.
+pub fn Picker.behind(p: Picker) -> bool { p.query_stale || p.scored < p.ready }
+
+/// How much of the input the current query has seen, 0 to 100.
+pub fn Picker.progress(p: Picker) -> u64 { if p.ready == 0 { 100 } else { p.scored * 100 / p.ready } }
+
+priv fn parse_is_blank(query: str, exact: bool) -> bool {
+    let (_, groups) = parse_query_groups(query, exact)
+    groups.len() == 0
+}
+
+/// Scores the next `SLICE_BYTES` or so, ending on a whole candidate. Offsets stay absolute.
+priv fn Picker.score_slice(mut p: Picker) needs { std.tasks.Tasks } {
+    let from: u64 = p.scored
+    let stop: u64 = p.ready
+    if p.ready - from > SLICE_BYTES {
+        let at: u64 = std.bytes.find_byte(p.text.view_of(), from + SLICE_BYTES, p.ready, p.set.sep)
+        stop = std.num.min(at + 1, p.ready)
+    }
+    let text: [u8] = p.text.view_of()[0..stop]
+    // The plan's shortcuts depend only on the bytes it will scan.
+    let plan: QueryPlan = compile_query(p.query, p.set.mode, p.set.sep, text[from..stop], p.set.exact)
+    if !plan.impossible {
+        let jobs: u64 = if stop - from < PARALLEL_MIN_BYTES { 1 } else { p.set.threads }
+        let fresh: Vec<fuzzy.ScanHit> = score_range(text, plan, p.set.mode, p.set.sep, from, jobs)
+        p.hits.append_copy(fresh)
+    }
+    p.scored = stop
+}
+
+/// `parallel_hits` over `text[from..]` only.
+priv fn score_range(text: [u8], plan: QueryPlan, mode: fuzzy.CaseMode, sep: u8, from: u64, jobs: u64) -> Vec<fuzzy.ScanHit> needs { std.tasks.Tasks } {
+    let width: u64 = std.num.min(jobs, std.tasks.Tasks.width())
+    if width <= 1 { return collect_hits(text, plan, mode, sep, Records { pos: from, stop: text.len }, 0) }
+    // More parts than workers keeps a slow stretch of input from holding up the rest.
+    let cuts: u64 = width * 4
+    let parts: Vec<Records> = []
+    let start: u64 = from
+    for i in 1..cuts {
+        let target: u64 = from + (text.len - from) / cuts * i
+        if target < start { continue }
+        let at: u64 = std.bytes.find_byte(text, target, text.len, sep)
+        if at >= text.len { break }
+        parts.push(Records { pos: start, stop: at + 1 })
+        start = at + 1
+    }
+    if start < text.len { parts.push(Records { pos: start, stop: text.len }) }
+    let runs = std.tasks.par_map(parts.view_of(), |part: Records| -> Vec<fuzzy.ScanHit> {
+        collect_hits(text, plan, mode, sep, part, 0)
+    })
+    let size: u64 = 0
+    for run in runs { size += run.len() }
+    let out: Vec<fuzzy.ScanHit> = Vec.with_capacity(size)
+    for run in runs { out.append_copy(run) }
+    out
+}
+
+/// Whether `a` belongs below `b`.
+priv fn ranks_below(a: fuzzy.ScanHit, b: fuzzy.ScanHit, sort: bool, rank: Rank, tac: bool) -> bool {
+    if sort {
+        if a.score != b.score { return a.score < b.score }
+        if rank is .Length && hit_mlen(a) != hit_mlen(b) { return hit_mlen(a) > hit_mlen(b) }
+    }
+    if tac { a.start < b.start } else { a.start > b.start }
+}
+
+/// Starts ranking over: the order or the window changed.
+fn Picker.forget_best(mut p: Picker) {
+    p.best.clear()
+    p.folded = 0
+}
+
+/// Folds matches found since the last call into the best `window`, then orders those for show.
+fn Picker.rank_rows(mut p: Picker) {
+    if p.blank { p.rows.clear(); p.first_rows(); return }
+    let sort: bool = p.set.sort
+    let rank: Rank = p.set.rank
+    let tac: bool = p.set.tac
+    let cap: u64 = p.window
+    // A heap of the best `cap`, worst at the root.
+    for i in p.folded..p.hits.len() {
+        let h: fuzzy.ScanHit = p.hits[i]
+        if p.best.len() < cap {
+            p.best.push(h)
+            let k: u64 = p.best.len() - 1
+            while k > 0 {
+                let up: u64 = (k - 1) / 2
+                if !ranks_below(p.best[k], p.best[up], sort, rank, tac) { break }
+                p.best.swap(k, up)
+                k = up
+            }
+        } else if ranks_below(p.best[0], h, sort, rank, tac) {
+            p.best[0] = h
+            let k: u64 = 0
+            loop {
+                let l: u64 = 2 * k + 1
+                if l >= cap { break }
+                let w: u64 = if l + 1 < cap && ranks_below(p.best[l + 1], p.best[l], sort, rank, tac) { l + 1 } else { l }
+                if !ranks_below(p.best[w], p.best[k], sort, rank, tac) { break }
+                p.best.swap(k, w)
+                k = w
+            }
+        }
+    }
+    p.folded = p.hits.len()
+    p.rows.clear()
+    p.rows.append_copy(p.best)
+    p.rows.sort_unstable_by(|a: fuzzy.ScanHit, b: fuzzy.ScanHit| -> Ordering {
+        if ranks_below(b, a, sort, rank, tac) { Ordering.Less } else if ranks_below(a, b, sort, rank, tac) { Ordering.Greater } else { Ordering.Equal }
+    })
+}
+
+/// With no query every candidate matches, in input order (last first under `--tac`).
+priv fn Picker.first_rows(mut p: Picker) {
+    let text: [u8] = p.text.view_of()[0..p.ready]
+    let sep: u8 = p.set.sep
+    let want: u64 = std.num.min(p.window, p.total)
+    if p.set.tac {
+        let stop: u64 = text.len
+        while p.rows.len() < want && stop > 0 {
+            let at: u64 = if text[stop - 1] == sep { stop - 1 } else { stop }
+            let start: u64 = last_sep_end(text[0..at], 0, sep)
+            p.rows.push(record_at(text, start, at, sep))
+            stop = start
+        }
+        return
+    }
+    let start: u64 = 0
+    while p.rows.len() < want && start < text.len {
+        let at: u64 = std.bytes.find_byte(text, start, text.len, sep)
+        p.rows.push(record_at(text, start, at, sep))
+        start = at + 1
+    }
+}
+
+/// Ranks every match rather than a window of the best.
+pub fn Picker.widen_all(mut p: Picker) {
+    if p.rows.len() == p.matched { return }
+    p.window = std.num.max(p.matched, 1)
+    p.forget_best()
+    p.rank_rows()
+}
+
+priv fn record_at(text: [u8], start: u64, at: u64, sep: u8) -> fuzzy.ScanHit {
+    let end: u64 = line_end(text, start, at, sep)
+    fuzzy.ScanHit { start, len_cr: ((end - start) << 1u64) | (if at != end { 1u64 } else { 0u64 }), score: 0 }
+}
+
+// ── reading the result ──────────────────────────────────────────────────────────────────────
+
+/// The bytes to show for `h`, without a trailing carriage return.
+pub fn Picker.shown(p: Picker, h: fuzzy.ScanHit) -> std.bytes.Bytes { bytes_from(p.text.view_of()[h.start..hit_match_end(h)]) }
+
+priv fn bytes_from(b: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
+    out.push_bytes(b)
+    out
+}
+
+pub fn Picker.is_marked(p: Picker, h: fuzzy.ScanHit) -> bool { p.marked.contains(h.start) }
+
+/// What accepting prints: the marks in the order they were made, else the row under the cursor.
+pub fn Picker.chosen(p: Picker) -> Vec<fuzzy.ScanHit> {
+    if p.marks.len() > 0 { return p.marks.clone() }
+    if p.cursor < p.rows.len() { [p.rows[p.cursor]] } else { [] }
+}
+
+pub fn Picker.write_choice(p: Picker, print_query: bool, end: u8, mut out: std.bytes.Bytes) -> bool {
+    if print_query { out.push_str(p.query); out.push_byte(end) }
+    let picked: Vec<fuzzy.ScanHit> = p.chosen()
+    for h in picked {
+        out.push_bytes(p.text.view_of()[h.start..hit_raw_end(h)])
+        out.push_byte(end)
+    }
+    picked.len() > 0
+}
+
+// ── moving and marking ──────────────────────────────────────────────────────────────────────
+
+priv fn Picker.clamp(mut p: Picker) {
+    let n: u64 = p.rows.len()
+    if p.cursor >= n { p.cursor = if n == 0 { 0 } else { n - 1 } }
+    if p.cursor < p.top { p.top = p.cursor }
+    if p.cursor >= p.top + p.page { p.top = p.cursor + 1 - p.page }
+    if n <= p.page { p.top = 0 } else if p.top > n - p.page { p.top = n - p.page }
+}
+
+pub fn Picker.set_page(mut p: Picker, rows: u64) {
+    p.page = std.num.max(rows, 1)
+    p.clamp()
+}
+
+/// Moves toward worse matches for a positive `by`, better ones for a negative one.
+pub fn Picker.step(mut p: Picker, by: i64) {
+    let at: i64 = p.cursor.to_i64() + by
+    let goal: u64 = if at < 0 { 0 } else { at.to_u64() }
+    if goal + p.page >= p.rows.len() && p.rows.len() < p.matched {
+        p.window = std.num.max(p.window * WINDOW_GROWTH, goal + p.page + 1)
+        p.forget_best()
+        p.rank_rows()
+    }
+    p.cursor = goal
+    p.clamp()
+}
+
+pub fn Picker.toggle(mut p: Picker) {
+    if !p.set.multi || p.cursor >= p.rows.len() { return }
+    let h: fuzzy.ScanHit = p.rows[p.cursor]
+    if p.marked.remove(h.start) {
+        p.marks.retain(|m: fuzzy.ScanHit| -> bool { m.start != h.start })
+    } else {
+        let _ = p.marked.insert(h.start)
+        p.marks.push(h)
+    }
+}
+
+// ── editing the query ───────────────────────────────────────────────────────────────────────
+
+priv fn prev_char(s: str, at: u64) -> u64 { if at == 0 { 0 } else { s.floor_char_boundary(at - 1) } }
+priv fn next_char(s: str, at: u64) -> u64 { if at >= s.len() { s.len() } else { at + std.text.scalar_len(s.byte(at)) } }
+
+/// Start of the word before `at`, words being runs without spaces.
+priv fn word_start(s: str, at: u64) -> u64 {
+    let i: u64 = at
+    while i > 0 && s.byte(i - 1) == ' ' { i -= 1 }
+    while i > 0 && s.byte(i - 1) != ' ' { i -= 1 }
+    i
+}
+
+priv fn word_end(s: str, at: u64) -> u64 {
+    let i: u64 = at
+    while i < s.len() && s.byte(i) == ' ' { i += 1 }
+    while i < s.len() && s.byte(i) != ' ' { i += 1 }
+    i
+}
+
+/// Replaces `query[from..to]` with `with` and leaves the edit point after it.
+priv fn Picker.splice(mut p: Picker, from: u64, to: u64, with: str) {
+    let next: str = "${p.query[0..from]}${with}${p.query[to..p.query.len()]}"
+    if next != p.query { p.query_stale = true }
+    p.query = next
+    p.edit = from + with.len()
+}
+
+/// Inserts typed or pasted text; line breaks and other control characters become spaces.
+pub fn Picker.insert(mut p: Picker, s: str) {
+    let clean: str = ""
+    for c in s.chars() { if c < 0x20 || c == 0x7F { clean.push(" ") } else { clean.push_char(std.text.Char(c)) } }
+    p.splice(p.edit, p.edit, clean)
+}
+
+/// One key's effect. The bindings are `fzf`'s defaults. `up` is the row step that moves the
+/// cursor up the screen: 1 when the list grows upward, -1 when it grows downward.
+pub fn Picker.on_key(mut p: Picker, code: u32, mods: u8, up: i64) -> Act {
+    let ctrl: bool = (mods & terminal.MOD_CTRL) != 0
+    let alt: bool = (mods & terminal.MOD_ALT) != 0
+    let shift: bool = (mods & terminal.MOD_SHIFT) != 0
+    let q: str = p.query.clone()
+    if ctrl {
+        match code {
+            'c' | 'g' | 'q' | '[' => return .Abort,
+            'm' => return .Accept,
+            'd' => { if q.len() == 0 { return .Abort }; p.splice(p.edit, next_char(q, p.edit), "") },
+            'a' => p.edit = 0,
+            'e' => p.edit = q.len(),
+            'b' => p.edit = prev_char(q, p.edit),
+            'f' => p.edit = next_char(q, p.edit),
+            'h' => p.splice(prev_char(q, p.edit), p.edit, ""),
+            'u' => p.splice(0, p.edit, ""),
+            'w' => p.splice(word_start(q, p.edit), p.edit, ""),
+            'k' | 'p' => p.step(up),
+            'j' | 'n' => p.step(-up),
+            'r' => { p.set.sort = !p.set.sort; p.forget_best(); p.rows_stale = true },
+            _ => return .Stay,
+        }
+        return .Redraw
+    }
+    if alt {
+        if code == 'b' { p.edit = word_start(q, p.edit) }
+        else if code == 'f' { p.edit = word_end(q, p.edit) }
+        else if code == 'd' { p.splice(p.edit, word_end(q, p.edit), "") }
+        else if code == terminal.KEY_BACKSPACE { p.splice(word_start(q, p.edit), p.edit, "") }
+        else { return .Stay }
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER { return .Accept }
+    if code == terminal.KEY_ESCAPE { return .Abort }
+    if code == terminal.KEY_UP { p.step(up) }
+    else if code == terminal.KEY_DOWN { p.step(-up) }
+    else if code == terminal.KEY_PAGE_UP { p.step(up * p.page.to_i64()) }
+    else if code == terminal.KEY_PAGE_DOWN { p.step(-up * p.page.to_i64()) }
+    else if code == terminal.KEY_LEFT { p.edit = prev_char(q, p.edit) }
+    else if code == terminal.KEY_RIGHT { p.edit = next_char(q, p.edit) }
+    else if code == terminal.KEY_HOME { p.edit = 0 }
+    else if code == terminal.KEY_END { p.edit = q.len() }
+    else if code == terminal.KEY_BACKSPACE { p.splice(prev_char(q, p.edit), p.edit, "") }
+    else if code == terminal.KEY_DELETE { p.splice(p.edit, next_char(q, p.edit), "") }
+    else if code == terminal.KEY_TAB {
+        if !p.set.multi { return .Stay }
+        p.toggle()
+        // `toggle+down` and `toggle+up`, as in `fzf`: down is screen-down in either layout.
+        p.step(if shift { up } else { -up })
+    }
+    else if is_typed(code) {
+        let s: str = ""
+        s.push_char(std.text.Char(code))
+        p.insert(s)
+    }
+    else { return .Stay }
+    .Redraw
+}
+
+/// A scalar a key can type: no controls, surrogates or the private range key codes live in.
+priv fn is_typed(code: u32) -> bool {
+    code >= 0x20 && code != 0x7F && code < 0x110000 && (code < 0xD800 || code > 0xF8FF)
+}

@@ -1,0 +1,236 @@
+/// `bite`: an interactive fuzzy picker for the terminal. Candidates come in on standard input,
+/// the choice goes out on standard output, and everything between happens on `/dev/tty`.
+/// Flags, keys and exit codes follow `fzf` wherever both have them: `0` something was chosen,
+/// `1` nothing matched, `2` an error, `130` interrupted.
+namespace bite
+
+pub const VERSION: str = "0.1.0"
+
+pub const HELP: str = """
+bite - a fuzzy picker
+
+Usage: command | bite [options]
+
+Search
+  -q, --query TEXT      start with TEXT as the query
+  -f, --filter TEXT     no interface: print what matches TEXT, best first
+  -e, --exact           match words as written; start a word with ' for fuzzy
+  -i / +i               ignore case / respect case (default: smart)
+      --no-sort, +s     keep input order
+      --tac             last line first
+      --scheme NAME     default, path or history (history: ties keep input order)
+
+Choosing
+  -m, --multi / +m      mark several with Tab and Shift-Tab
+  -1, --select-1        a single match is chosen without asking
+  -0, --exit-0          exit at once when nothing matches
+      --print-query     print the query as the first line
+      --read0, --print0 NUL between lines in, or out
+
+Display
+      --height N[%]     use N lines, or N percent, below the cursor
+      --reverse         prompt at the top (also --layout reverse)
+      --prompt TEXT     the prompt (default: "> ")
+      --header TEXT     a line shown beside the prompt
+
+  -h, --help            this text
+      --version         the version
+
+Query: words must all match. 'exact ^start end$ !not, and a | b for either.
+Exit: 0 chosen, 1 no match, 2 error, 130 interrupted.
+"""
+
+pub struct Args {
+    set: Settings = Settings {},
+    look: Look = Look {},
+    query: str = "",
+    filter: Option<str> = .None,
+    height: Height = .Full,
+    select_one: bool = false,
+    exit_empty: bool = false,
+    print_query: bool = false,
+    print0: bool = false,
+}
+
+pub enum Ask {
+    Run { args: Args },
+    Say { text: str },
+    Bad { why: str },
+}
+
+/// `40%` or `12`; `fzf`'s `~` (fit to content) is read as the plain number.
+pub fn height_of(s: str) -> Option<Height> {
+    let t: str = if s.starts_with("~") { s[1..s.len()].clone() } else { s.clone() }
+    let pct: bool = t.ends_with("%")
+    let digits: str = if pct { t[0..t.len() - 1].clone() } else { t }
+    let n: u64 = try { std.num.parse_u64(digits)? } catch { std.Malformed { .. } => return .None, std.Overflow {} => return .None }
+    if n == 0 || (pct && n > 100) || n > 10_000 { return .None }
+    .Some(if pct { .Percent(n) } else { .Lines(n) })
+}
+
+/// Long options that take a value, and the short ones that mean the same.
+priv const VALUED: [str; 8] = ["--query", "--filter", "--scheme", "--height", "--layout", "--prompt", "--header", "--tiebreak"]
+
+pub fn read_args(words: [str]) -> Ask {
+    let a: Args = Args {}
+    let i: u64 = 0
+    while i < words.len {
+        let w: str = words[i].clone()
+        i += 1
+        if w.len() > 2 && w.starts_with("--") {
+            let name: str = w.clone()
+            let val: Option<str> = .None
+            match (try w.find("=")) { .Ok(at) => { name = w[0..at].clone(); val = .Some(w[at + 1..w.len()].clone()) }, .Err(_) => () }
+            let takes: bool = false
+            for v in VALUED { if v == name { takes = true } }
+            if takes && val is .None {
+                if i >= words.len { return .Bad { why: "$name needs a value" } }
+                val = .Some(words[i].clone())
+                i += 1
+            }
+            if !takes && val is .Some(_) { return .Bad { why: "$name takes no value" } }
+            if set_long(mut a, name, val ?? "") is .Some(r) { return r }
+            continue
+        }
+        if w == "+m" { a.set.multi = false; continue }
+        if w == "+s" { a.set.sort = false; continue }
+        if w == "+i" { a.set.mode = .Sensitive; continue }
+        if w.len() < 2 || w.byte(0) != '-' || w == "--" { return .Bad { why: "unexpected argument: $w" } }
+        // Short options, which may share one dash: -m1, -em, -qtext.
+        let k: u64 = 1
+        while k < w.len() {
+            let c: u8 = w.byte(k)
+            k += 1
+            if c == 'q' || c == 'f' {
+                let v: str = ""
+                if k < w.len() { v = w[k..w.len()].clone() } else {
+                    if i >= words.len { return .Bad { why: "$w needs a value" } }
+                    v = words[i].clone()
+                    i += 1
+                }
+                if c == 'q' { a.query = v } else { a.filter = .Some(v) }
+                break
+            }
+            if c == 'm' { a.set.multi = true }
+            else if c == 'e' { a.set.exact = true }
+            else if c == 'i' { a.set.mode = .Insensitive }
+            else if c == '1' { a.select_one = true }
+            else if c == '0' { a.exit_empty = true }
+            else if c == 'h' { return .Say { text: HELP } }
+            else { return .Bad { why: "unknown option: $w" } }
+        }
+    }
+    .Run { args: a }
+}
+
+priv fn set_long(mut a: Args, name: str, val: str) -> Option<Ask> {
+    if name == "--query" { a.query = val.clone() }
+    else if name == "--filter" { a.filter = .Some(val.clone()) }
+    else if name == "--exact" { a.set.exact = true }
+    else if name == "--ignore-case" { a.set.mode = .Insensitive }
+    else if name == "--no-ignore-case" { a.set.mode = .Sensitive }
+    else if name == "--smart-case" { a.set.mode = .Smart }
+    else if name == "--no-sort" { a.set.sort = false }
+    else if name == "--tac" { a.set.tac = true }
+    else if name == "--multi" { a.set.multi = true }
+    else if name == "--no-multi" { a.set.multi = false }
+    else if name == "--select-1" { a.select_one = true }
+    else if name == "--exit-0" { a.exit_empty = true }
+    else if name == "--print-query" { a.print_query = true }
+    else if name == "--read0" { a.set.sep = 0 }
+    else if name == "--print0" { a.print0 = true }
+    else if name == "--reverse" { a.look.layout = .Down }
+    else if name == "--prompt" { a.look.prompt = val.clone() }
+    else if name == "--header" { a.look.header = val.clone() }
+    else if name == "--help" { return .Some(.Say { text: HELP }) }
+    else if name == "--version" { return .Some(.Say { text: "bite $VERSION\n" }) }
+    else if name == "--height" {
+        let .Some(h) = height_of(val) else { return .Some(.Bad { why: "--height wants a number of lines or a percentage" }) }
+        a.height = h
+    }
+    else if name == "--layout" {
+        if val == "default" { a.look.layout = .Up }
+        else if val == "reverse" { a.look.layout = .Down }
+        else { return .Some(.Bad { why: "--layout is default or reverse" }) }
+    }
+    else if name == "--scheme" {
+        if val == "history" { a.set.rank = .Index }
+        else if val == "default" || val == "path" { a.set.rank = .Length }
+        else { return .Some(.Bad { why: "--scheme is default, path or history" }) }
+    }
+    else if name == "--tiebreak" {
+        if val == "index" { a.set.rank = .Index }
+        else if val == "length" { a.set.rank = .Length }
+        else { return .Some(.Bad { why: "--tiebreak is length or index" }) }
+    }
+    else { return .Some(.Bad { why: "unknown option: $name" }) }
+    .None
+}
+
+/// Writes everything, treating a closed reader as success.
+priv fn say(bytes: [u8], code: u8) -> u8 needs { std.sys.Stdio } {
+    try { let _ = std.sys.Stdio.write_out_or_broken_pipe(bytes)?; code } catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("bite: <stdout>: $kind"); 2 },
+    }
+}
+
+/// `--filter`: the engine's streaming path when it orders the same way, else the picker's own.
+priv fn run_filter(a: Args, query: str) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let p: Picker = Picker.start(a.set, query)
+    read_everything(mut p)
+    let end: u8 = if a.print0 { 0 } else { '\n' }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if a.print_query { out.push_str(query); out.push_byte(end) }
+    if a.set.rank is .Length && !a.set.tac {
+        if out.len() > 0 { let _ = say(out.view_of(), 0); out.clear() }
+        let o: Options = Options { query: query.clone(), mode: a.set.mode, sort: a.set.sort, exact: a.set.exact, read0: a.set.sep == 0, print0: a.print0, threads: a.set.threads }
+        let any: bool = try { filter_text(p.text.view_of(), o, mut out, true)? } catch {
+            std.sys.IoError { kind, .. } => { if !(kind is .BrokenPipe) { std.sys.Stdio.eprintln("bite: <stdout>: $kind"); return 2 }; true },
+        }
+        return if any { 0 } else { 1 }
+    }
+    let _ = p.refresh(0)
+    p.widen_all()
+    for h in p.rows { out.push_bytes(p.text.view_of()[h.start..hit_raw_end(h)]); out.push_byte(end) }
+    say(out.view_of(), if p.rows.len() > 0 { 0 } else { 1 })
+}
+
+priv fn run_args(move a: Args) -> u8
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup }
+{
+    if a.filter is .Some(q) { return run_filter(a, q) }
+    if std.sys.Stdio.is_tty(0) {
+        std.sys.Stdio.eprintln("bite: nothing to choose from; pipe lines in, for example: ls | bite")
+        return 2
+    }
+    let end: u8 = if a.print0 { 0 } else { '\n' }
+    let p: Picker = Picker.start(a.set, a.query)
+    if a.select_one || a.exit_empty {
+        read_everything(mut p)
+        let _ = p.refresh(0)
+        if (p.matched == 1 && a.select_one) || (p.matched == 0 && a.exit_empty) {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let any: bool = p.write_choice(a.print_query, end, mut out)
+            return say(out.view_of(), if any { 0 } else { 1 })
+        }
+    }
+    match run_picker(mut p, mut a.look, a.height, a.print_query, end) {
+        .Done { code, out } => say(out.view_of(), code),
+        .NoTerminal { why } => { std.sys.Stdio.eprintln("bite: cannot open the terminal: $why"); 2 },
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live,
+        terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+    } {
+        std.sys.Process.ignore_sigpipe()
+        let words: Vec<str> = std.os.args()
+        match read_args(words.view_of()) {
+            .Run { args } => run_args(move args),
+            .Say { text } => say(text.trim_start(), 0),
+            .Bad { why } => { std.sys.Stdio.eprintln("bite: $why; see bite --help"); 2 },
+        }
+    }
+}
