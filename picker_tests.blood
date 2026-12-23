@@ -144,10 +144,14 @@ test "drawing never fails, whatever the size and text" (seed: u64, mut random: s
         p.eof = true
         p.absorb()
         let k: Look = Look { layout: if random.pick(2) == 1 { .Up } else { .Down }, header: if random.pick(2) == 1 { "h\te" } else { "" }, mono: random.pick(2) == 1 }
-        let g: terminal.Grid = terminal.new_grid(1 + random.pick(30), 1 + random.pick(8))
+        let g: terminal.Grid = terminal.new_grid(1 + random.pick(60), 1 + random.pick(12))
+        let sides: Vec<Side> = [.Right, .Left, .Up, .Down]
+        let v: Preview = Preview.start(PreviewSpec { cmd: if random.pick(3) == 0 { "" } else { "x" }, side: sides[random.pick(4)], size: if random.pick(2) == 1 { .Percent(1 + random.pick(100)) } else { .Lines(1 + random.pick(80)) } })
+        v.feed(text.view_of())
+        v.scroll_by(random.pick(5).to_i64())
         p.set_page(g.rows)
         let _ = p.refresh(0)
-        paint_frame(mut g, p, k)
+        paint_frame(mut g, p, k, v)
         assert terminal.verify_invariants(g)
     }
 }

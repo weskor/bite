@@ -10,7 +10,8 @@ bindings, end-to-end and property tests.
 
 ## 0.2: daily driver
 
-- [ ] Preview pane (`--preview`), cancelling a stale preview when the cursor moves
+- [x] Preview pane (`--preview`), cancelling a stale preview when the cursor moves
+- [ ] Preview: wrap, start line (`+N`), wake on output instead of polling every 8 ms
 - [ ] Accent folding: `cafe` finds `café`
 - [ ] `--nth`, `--with-nth`, `--delimiter`
 - [ ] `BITE_DEFAULT_OPTS`, and a built-in file walk when nothing is piped in (`walk` package)

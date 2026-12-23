@@ -32,6 +32,10 @@ Display
       --reverse         prompt at the top (also --layout reverse)
       --prompt TEXT     the prompt (default: "> ")
       --header TEXT     a line shown beside the prompt
+      --preview CMD     show the output of CMD for the current line; {} is the
+                        line, {+} every marked line, {q} the query, each quoted
+      --preview-window  right, left, up or down, a size such as 60%, hidden;
+                        default right,50%. Shift-Up/Down scroll, Ctrl-/ hides
 
   -h, --help            this text
       --version         the version
@@ -43,6 +47,7 @@ Exit: 0 chosen, 1 no match, 2 error, 130 interrupted.
 pub struct Args {
     set: Settings = Settings {},
     look: Look = Look {},
+    preview: PreviewSpec = PreviewSpec {},
     query: str = "",
     filter: Option<str> = .None,
     height: Height = .Full,
@@ -69,7 +74,7 @@ pub fn height_of(s: str) -> Option<Height> {
 }
 
 /// Long options that take a value, and the short ones that mean the same.
-priv const VALUED: [str; 8] = ["--query", "--filter", "--scheme", "--height", "--layout", "--prompt", "--header", "--tiebreak"]
+priv const VALUED: [str; 10] = ["--preview", "--preview-window", "--query", "--filter", "--scheme", "--height", "--layout", "--prompt", "--header", "--tiebreak"]
 
 pub fn read_args(words: [str]) -> Ask {
     let a: Args = Args {}
@@ -142,6 +147,13 @@ priv fn set_long(mut a: Args, name: str, val: str) -> Option<Ask> {
     else if name == "--reverse" { a.look.layout = .Down }
     else if name == "--prompt" { a.look.prompt = val.clone() }
     else if name == "--header" { a.look.header = val.clone() }
+    else if name == "--preview" {
+        if unsupported_field(val) is .Some(f) { return .Some(.Bad { why: "--preview cannot fill in $f yet; use {} for the whole line" }) }
+        a.preview.cmd = val.clone()
+    }
+    else if name == "--preview-window" {
+        if read_window(mut a.preview, val) is .Some(part) { return .Some(.Bad { why: "--preview-window does not know $part" }) }
+    }
     else if name == "--help" { return .Some(.Say { text: HELP }) }
     else if name == "--version" { return .Some(.Say { text: "bite $VERSION\n" }) }
     else if name == "--height" {
@@ -196,7 +208,7 @@ priv fn run_filter(a: Args, query: str) -> u8 needs { std.tasks.Tasks, std.sys.C
 }
 
 priv fn run_args(move a: Args) -> u8
-    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup }
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup }
 {
     if a.filter is .Some(q) { return run_filter(a, q) }
     if std.sys.Stdio.is_tty(0) {
@@ -214,7 +226,8 @@ priv fn run_args(move a: Args) -> u8
             return say(out.view_of(), if any { 0 } else { 1 })
         }
     }
-    match run_picker(mut p, mut a.look, a.height, a.print_query, end) {
+    let preview: Preview = Preview.start(a.preview.clone())
+    match run_picker(mut p, mut a.look, mut preview, a.height, a.print_query, end) {
         .Done { code, out } => say(out.view_of(), code),
         .NoTerminal { why } => { std.sys.Stdio.eprintln("bite: cannot open the terminal: $why"); 2 },
     }

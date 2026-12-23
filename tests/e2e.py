@@ -165,6 +165,53 @@ def pasted_text_lands_in_the_query():
     s = Shell(); s.run("seq 3", "--print-query"); until(lambda x: "3/3" in x, "count")
     tmux("set-buffer", "hello\nworld"); tmux("paste-buffer", "-p", "-t", "t"); until(lambda x: "> hello world" in x, "paste"); s.keys("Enter"); eq(s.end(), (1, b"hello world\n"))
 
+FILES = os.path.join(TMP, "files"); os.makedirs(FILES, exist_ok=True)
+for n, c in {"a b.txt": "alpha file\n", "it's $(touch pwned).txt": "tricky file\n", "long.txt": "".join(f"line {i}\n" for i in range(1, 200)),
+             "colour.txt": "\x1b[31mred\x1b[0m plain\x1b]0;evil\x07 end\n"}.items(): open(os.path.join(FILES, n), "w").write(c)
+def procs(tag): return subprocess.run(["pgrep", "-f", tag], capture_output=True, text=True).stdout.split()
+
+@test
+def preview_follows_the_cursor():
+    s = Shell(90, 14); s.run(f"ls {FILES}", f"--reverse --preview 'cat {FILES}/{{}}'"); until(lambda x: "alpha file" in x and "│" in x, "first preview")
+    s.text("colour"); x = until(lambda x: "red plain end" in x, "second preview"); assert "alpha" not in x, x
+    s.keys("Enter"); eq(s.end(), (0, b"colour.txt\n"))
+
+@test
+def preview_quotes_hostile_names():
+    s = Shell(90, 14); s.run(f"ls {FILES}", f"--preview 'cd {FILES}; cat {{}}' -q touch"); until(lambda x: "tricky file" in x, "preview"); s.keys("Escape"); s.end()
+    assert not os.path.exists(os.path.join(FILES, "pwned")), "a file name ran as a command"
+
+@test
+def preview_scrolls_and_hides():
+    s = Shell(90, 14); s.run(f"ls {FILES}", f"--preview 'cat {FILES}/{{}}' -q long"); until(lambda x: "line 1 " in x and "1/199" in x, "preview")
+    s.keys("S-Down", "S-Down"); until(lambda x: "3/199" in x and "line 3" in x, "scroll")
+    s.keys("C-_"); until(lambda x: "│" not in x, "hidden"); s.keys("C-_"); until(lambda x: "│" in x and "line" in x, "back"); s.keys("Escape"); s.end()
+
+@test
+def preview_shows_output_as_it_comes_and_dies_on_exit():
+    tag = f"slp{os.getpid()}"
+    s = Shell(90, 14); s.run("seq 3", f"--preview 'echo now {{}}; sh -c \"sleep 60; : {tag}\"; echo never'"); until(lambda x: "now 1" in x, "partial output")
+    assert procs(tag); s.keys("Up"); until(lambda x: "now 2" in x, "next"); time.sleep(.1)
+    n = len(procs(tag)); s.keys("Escape"); eq(s.end()[0], 130); time.sleep(.2); eq(procs(tag), []); assert n <= 3, f"{n} processes: expected bite and one preview (two shells)"
+
+@test
+def endless_preview_does_not_block():
+    s = Shell(90, 14); s.run("seq 30", "--preview 'yes {}'"); until(lambda x: "│" in x and "30/30" in x, "start"); time.sleep(.5)
+    s.text("17"); until(lambda x: "1/30" in x and "> 17" in x, "typing"); s.keys("Enter"); eq(s.end(), (0, b"17\n"))
+
+@test
+def preview_cannot_steal_the_keyboard():
+    s = Shell(90, 14); s.run("seq 3", "--preview 'cat /dev/tty; cat; echo done'"); until(lambda x: "done" in x, "preview ends"); s.text("2"); until(lambda x: "> 2" in x, "typing"); s.keys("Enter"); eq(s.end(), (0, b"2\n"))
+
+@test
+def preview_in_a_short_inline_picker():
+    s = Shell(90, 20); s.run("seq 9", "--height 8 --preview 'echo p{}' --preview-window up,2"); until(lambda x: "p1" in x and "9/9" in x, "preview"); s.keys("Enter"); eq(s.end(), (0, b"1\n"))
+    time.sleep(.2); assert "p1" not in screen()
+
+@test
+def field_placeholders_are_refused_clearly():
+    r = subprocess.run([BITE, "--preview", "cat {1}"], stdin=subprocess.DEVNULL, capture_output=True, text=True); eq(r.returncode, 2); assert "{1}" in r.stderr
+
 try:
     for t in tests:
         try: t(); print("ok  ", t.__name__)

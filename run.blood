@@ -52,19 +52,126 @@ pub fn read_everything(mut p: Picker) needs { std.sys.Stdio } {
     p.absorb()
 }
 
-priv fn draw(mut rt: tui.Runtime<u8>, p: Picker, k: Look, now: u64) {
-    let _ = rt.render_with_canvas(now, |mut v| {
-        v.col(.fill()) { v => v.canvas("bite") }
+priv fn draw(mut rt: tui.Runtime<u8>, p: Picker, k: Look, v: Preview, now: u64) {
+    let _ = rt.render_with_canvas(now, |mut b| {
+        b.col(.fill()) { b => b.canvas("bite") }
     }, |_d: tui.engine.Decl, _l: tui.engine.Laid, mut g: terminal.Grid| -> () {
         terminal.clear(mut g)
-        paint_frame(mut g, p, k)
+        paint_frame(mut g, p, k, v)
     })
 }
 
+/// How long a new preview may stay silent before the old text makes way for it.
+priv const PREVIEW_PATIENCE_NS: u64 = 300_000_000
+/// How often a running preview is looked at: often at first, then rarely, for ones that never end.
+priv const PREVIEW_POLL_NS: u64 = 8_000_000
+priv const PREVIEW_POLL_SLOW_NS: u64 = 50_000_000
+priv const PREVIEW_FRESH_NS: u64 = 1_000_000_000
+
+/// The process behind the preview pane.
+priv struct Job {
+    priv child: Option<std.sys.IoChild> = .None,
+    /// The filled-in command it runs, or last ran.
+    priv script: str = "",
+    priv since: u64 = 0,
+}
+
+priv fn Job.stop(mut j: Job) needs { std.sys.Process } {
+    match move std.mem.replace<Option<std.sys.IoChild>>(mut j.child, .None) { .Some(c) => std.sys.IoChild.abort(move c), .None => () }
+}
+
+/// Ends the preview for good.
+priv fn Job.close(move j: Job) needs { std.sys.Process } {
+    let Job { child, .. } = move j
+    match move child { .Some(c) => std.sys.IoChild.abort(move c), .None => () }
+}
+
+/// Keeps `c`, stopping any child already held.
+priv fn Job.hold(mut j: Job, move c: std.sys.IoChild) needs { std.sys.Process } {
+    match move std.mem.replace<Option<std.sys.IoChild>>(mut j.child, .Some(move c)) { .Some(old) => std.sys.IoChild.abort(move old), .None => () }
+}
+
+/// Starts the command for the row under the cursor unless it is the one already shown.
+/// It gets no terminal and a session of its own, so it cannot read keys or outlive its turn.
+priv fn Job.aim(mut j: Job, mut v: Preview, p: Picker, area: Option<Area>, now: u64) -> bool needs { std.sys.Process, std.sys.Env } {
+    let .Some(a) = area else { if j.script.len() > 0 { j.stop(); j.script = ""; v.wipe(); v.running = false; return true }; return false }
+    let filled: str = if p.rows.len() == 0 { "" } else {
+        "export LINES=${a.h} COLUMNS=${a.w} FZF_PREVIEW_LINES=${a.h} FZF_PREVIEW_COLUMNS=${a.w}\n${fill_command(v.spec.cmd, p)}"
+    }
+    if filled == j.script { return false }
+    j.stop()
+    j.script = filled
+    j.since = now
+    v.running = false
+    if j.script.len() == 0 { v.wipe(); return true }
+    let cmd: std.sys.Command = std.sys.command("sh")
+    cmd.args = ["-c", j.script.clone()]
+    let how: std.sys.SpawnOptions = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true }
+    try {
+        let c: std.sys.IoChild = std.sys.spawn_io(cmd, how)?
+        j.hold(move c)
+        v.waiting = true
+        v.running = true
+    } catch {
+        std.sys.IoError { kind, .. } => { v.wipe(); v.feed("cannot run the preview: $kind\n") },
+    }
+    true
+}
+
+/// Takes what the command has printed so far; `true` when the pane changed.
+priv fn Job.drain(mut j: Job, mut v: Preview, now: u64) -> bool needs { std.sys.Process } {
+    if j.child is .None { return false }
+    let changed: bool = false
+    match move std.mem.replace<Option<std.sys.IoChild>>(mut j.child, .None) {
+        .None => return false,
+        .Some(c) => {
+            let child: std.sys.IoChild = move c
+            let (over, any) = read_output(mut child, mut v)
+            changed = any || over
+            // Silent for too long: the old text no longer describes the row under the cursor.
+            if v.waiting && (over || now >= j.since + PREVIEW_PATIENCE_NS) { v.wipe(); changed = true }
+            if over { std.sys.IoChild.abort(move child); v.running = false } else { j.hold(move child) }
+        },
+    }
+    changed
+}
+
+/// Whether the output ended (or must), and whether any arrived.
+priv fn read_output(mut c: std.sys.IoChild, mut v: Preview) -> (bool, bool) {
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    let any: bool = false
+    let until: u64 = std.perf.now_ns() + READ_SLICE_NS
+    while std.perf.now_ns() < until {
+        got.clear()
+        let n: Option<u64> = try { .Some(c.read_stdout_within(mut got, 0)?) } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut | .WouldBlock { .None } else { .Some(0) },
+        }
+        let .Some(count) = n else { break }
+        if count == 0 { return (true, any) }
+        v.feed(got.view_of())
+        any = true
+        if v.text.len() > PREVIEW_MAX_BYTES { v.feed(b"\n\x1b[0;7m stopped: too much output \x1b[0m\n"); return (true, true) }
+    }
+    (false, any)
+}
+
+/// Keys that belong to the preview: Shift-arrows and Shift-PageUp/Down scroll, Ctrl-/ hides it.
+priv fn preview_key(mut v: Preview, code: u32, mods: u8, page: u64) -> bool {
+    if v.spec.cmd.len() == 0 { return false }
+    if (mods & terminal.MOD_CTRL) != 0 && (code == '/' || code == '_' || code == '7') { v.hidden = !v.hidden; return true }
+    if (mods & terminal.MOD_SHIFT) == 0 || !v.on() { return false }
+    if code == terminal.KEY_UP { v.scroll_by(-1) }
+    else if code == terminal.KEY_DOWN { v.scroll_by(1) }
+    else if code == terminal.KEY_PAGE_UP { v.scroll_by(-(page.to_i64())) }
+    else if code == terminal.KEY_PAGE_DOWN { v.scroll_by(page.to_i64()) }
+    else { return false }
+    true
+}
+
 /// Applies one decoded event. A window size only marks the page stale; the loop refits it.
-priv fn apply_event(mut p: Picker, mut k: Look, ev: terminal.Event, rx: [u8]) -> Act {
+priv fn apply_event(mut p: Picker, mut k: Look, mut v: Preview, preview_rows: u64, ev: terminal.Event, rx: [u8]) -> Act {
     match ev {
-        terminal.Event.Key { code, mods, kind, .. } => if kind == terminal.KEY_RELEASE { .Stay } else { p.on_key(code, mods, k.up_step()) },
+        terminal.Event.Key { code, mods, kind, .. } => if kind == terminal.KEY_RELEASE { .Stay } else if preview_key(mut v, code, mods, preview_rows) { .Redraw } else { p.on_key(code, mods, k.up_step()) },
         terminal.Event.Paste { span } => {
             let s: str = std.bytes.to_str(rx[span.off..span.off + span.len]) ?? ""
             p.insert(s.trim())
@@ -83,8 +190,8 @@ priv fn apply_event(mut p: Picker, mut k: Look, ev: terminal.Event, rx: [u8]) ->
 
 /// Runs the picker on `/dev/tty` until a choice or an abort. Standard output stays untouched, so
 /// `$(bite)` captures only the choice.
-pub fn run_picker(mut p: Picker, mut k: Look, height: Height, print_query: bool, end: u8) -> Outcome
-    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup }
+pub fn run_picker(mut p: Picker, mut k: Look, mut v: Preview, height: Height, print_query: bool, end: u8) -> Outcome
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup }
 {
     let tty: std.os.Fd = try { std.sys.Fs.open("/dev/tty", .ReadWrite)? } catch {
         std.sys.IoError { kind, .. } => return .NoTerminal { why: "$kind" },
@@ -110,16 +217,20 @@ pub fn run_picker(mut p: Picker, mut k: Look, height: Height, print_query: bool,
     let dirty: bool = true
     let fresh: bool = false
     let next_stream_frame: u64 = 0
+    let job: Job = Job {}
     let act: Act = loop {
         if !host.is_tty() { break Act.Abort }
         if rt.modes.want != 0u8 { if !host.apply(mut rt.modes) { break Act.Abort } }
         let now: u64 = host.now()
-        if dirty { p.set_page(rt.rows.to_u64() - std.num.min(rt.rows.to_u64(), k.chrome())) }
+        let areas: Split = split(rt.cols.to_u64(), rt.rows.to_u64(), v)
+        let preview_rows: u64 = match areas.preview { .Some(a) => a.h, .None => 0 }
+        if dirty { p.set_page(areas.list.h - std.num.min(areas.list.h, k.chrome())) }
         if p.behind() || (p.rows_stale && now >= next_stream_frame) {
             if p.refresh(SCORE_TURN_NS) { fresh = true }
         }
         if dirty || (fresh && (!p.rows_stale || host.now() >= next_stream_frame)) {
-            draw(mut rt, p, k, host.now())
+            if v.spec.cmd.len() > 0 && !p.query_stale { let _ = job.aim(mut v, p, areas.preview, host.now()) }
+            draw(mut rt, p, k, v, host.now())
             if !rt.flush(mut host) { break Act.Abort }
             dirty = false
             fresh = false
@@ -128,6 +239,11 @@ pub fn run_picker(mut p: Picker, mut k: Look, height: Height, print_query: bool,
         let due: u64 = rt.keys.deadline
         if p.behind() { due = 1 }
         else if (p.rows_stale || fresh) && (due == 0 || next_stream_frame < due) { due = next_stream_frame }
+        if job.child is .Some(_) {
+            let t: u64 = host.now()
+            let look: u64 = t + (if t < job.since + PREVIEW_FRESH_NS { PREVIEW_POLL_NS } else { PREVIEW_POLL_SLOW_NS })
+            if due == 0 || look < due { due = look }
+        }
         let left: i64 = if due == 0 { -1i64 } else { let t: u64 = host.now(); if due <= t { 0i64 } else { (due - t).to_i64() } }
         host.sync_input_deadline(rt.keys.deadline)
         let ready: i32 = wch.wait_host(mut host, if p.eof { -1 } else { 0 }, left)
@@ -141,6 +257,7 @@ pub fn run_picker(mut p: Picker, mut k: Look, height: Height, print_query: bool,
             if !read_ready(mut p, wch) { p.eof = true; dirty = true }
             p.absorb()
         }
+        if job.drain(mut v, host.now()) { dirty = true }
         // Keys last, so a burst of typing is answered with one refresh. An empty step lets the
         // decoder settle a lone Escape once its deadline passes.
         let got: i64 = if (ready & terminal.WAIT_INPUT) != 0 { host.read(host.now() + 1, mut buf) } else { 0 }
@@ -153,7 +270,7 @@ pub fn run_picker(mut p: Picker, mut k: Look, height: Height, print_query: bool,
         for i in 0..events.len() {
             let ev: terminal.Event = events[i]
             let _ = rt.route_event(ev)
-            match apply_event(mut p, mut k, ev, rt.rx.view_of()) {
+            match apply_event(mut p, mut k, mut v, preview_rows, ev, rt.rx.view_of()) {
                 .Stay => (),
                 .Redraw => dirty = true,
                 a => { end_act = a; break },
@@ -162,6 +279,7 @@ pub fn run_picker(mut p: Picker, mut k: Look, height: Height, print_query: bool,
         if !(end_act is .Stay) { break end_act }
         if rt.is_dirty() { dirty = true }
     }
+    Job.close(move job)
     // Accept what is on screen for the query as typed, even if its last keys were not drawn yet.
     if act is .Accept { let _ = p.refresh(0) }
     let drawn: u64 = host.inline_rows().to_u64()

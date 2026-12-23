@@ -5,7 +5,7 @@ Pipe lines in, type, press Enter, get your choice on standard output.
 
 ```sh
 git branch --format='%(refname:short)' | bite | xargs git switch
-vim "$(bfd | bite --reverse --height 40%)"
+vim "$(bfd | bite --preview 'cat {}')"
 ```
 
 Flags, keys, query syntax and exit codes follow `fzf` where both have them. Run `bite --help` for
@@ -42,7 +42,9 @@ One-shot `--filter` runs are 4 to 5 times faster at about half the memory. Repro
 - Accents count: `cafe` does not find `café` yet.
 - Ranking differs: on 200 random queries both found the same lines every time and agreed on the
   first result 150 times.
-- Not there yet: `--preview`, `--bind`, `--nth`, `--ansi`, listing files without input.
+- `--preview` fills in `{}`, `{+}` and `{q}`; fields such as `{1}` are refused for now. The pane
+  shows colours but not images, and does not wrap. Ctrl-/ hides it without any `--bind`.
+- Not there yet: `--bind`, `--nth`, `--ansi`, listing files without input.
 
 ## Design
 
@@ -52,6 +54,7 @@ One-shot `--filter` runs are 4 to 5 times faster at about half the memory. Repro
 | `run.blood` | the loop: keyboard and input together, scoring in short turns |
 | `picker.blood` | the state and what keys do; no terminal, so tests drive it directly |
 | `view.blood` | drawing; candidate text is treated as hostile |
+| `preview.blood` | filling in the command, layout, coloured output |
 | `engine.blood` | the matcher, vendored from Blood |
 
 `./check.sh` runs everything. MIT licensed; see `THIRD_PARTY_NOTICES.md`.

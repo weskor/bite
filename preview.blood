@@ -1,0 +1,314 @@
+/// The preview pane without its process: how a `--preview` command is filled in, where the pane
+/// goes, and what its output looks like. Output may use colours (SGR); every other escape is
+/// dropped, so a preview can never drive the terminal. `run.blood` runs the command.
+namespace bite
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Side { Right, Left, Up, Down }
+
+pub struct PreviewSpec {
+    pub cmd: str = "",
+    pub side: Side = .Right,
+    pub size: Height = .Percent(50),
+    pub hidden: bool = false,
+}
+
+/// Most output one preview keeps; a command that prints more is stopped.
+pub const PREVIEW_MAX_BYTES: u64 = 4_194_304
+
+/// Reads `--preview-window`: a side, a size and `hidden`, in any order. The failure names the part.
+pub fn read_window(mut s: PreviewSpec, text: str) -> Option<str> {
+    for part in text.replace(":", ",").split(",") {
+        if part == "" || part == "nohidden" || part == "nowrap" { continue }
+        if part == "right" { s.side = .Right }
+        else if part == "left" { s.side = .Left }
+        else if part == "up" || part == "top" { s.side = .Up }
+        else if part == "down" || part == "bottom" { s.side = .Down }
+        else if part == "hidden" { s.hidden = true }
+        else if height_of(part) is .Some(h) { s.size = h }
+        else { return .Some(part.clone()) }
+    }
+    .None
+}
+
+/// A field placeholder such as `{1}` or `{-1..}`, which `bite` cannot fill in yet.
+pub fn unsupported_field(cmd: str) -> Option<str> {
+    let i: u64 = 0
+    while i < cmd.len() {
+        if cmd.byte(i) == '{' && !(i > 0 && (cmd.byte(i - 1) == '$' || cmd.byte(i - 1) == '\\')) {
+            let j: u64 = i + 1
+            while j < cmd.len() && (cmd.byte(j) == '-' || cmd.byte(j) == '.' || cmd.byte(j) == ',' || (cmd.byte(j) >= '0' && cmd.byte(j) <= '9')) { j += 1 }
+            if j > i + 1 && j < cmd.len() && cmd.byte(j) == '}' { return .Some(cmd[i..j + 1].clone()) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Appends `b` as one shell word. Bytes that are not UTF-8 go through `printf`, because the
+/// command itself must be text; NUL cannot be in an argument and is left out.
+pub fn push_quoted(mut out: str, b: [u8]) {
+    out.push("'")
+    let i: u64 = 0
+    while i < b.len {
+        let c: u8 = b[i]
+        let n: u64 = 1
+        if c == '\'' { out.push("'\\''") }
+        else if c == 0 { () }
+        else {
+            let good: Option<str> = .None
+            if c < 0x80 { good = (try std.bytes.to_str(b[i..i + 1])).ok() }
+            else { match (try std.bytes.decode_utf8_at(b, i)) { .Ok(d) => { n = d.len; good = (try std.bytes.to_str(b[i..i + n])).ok() }, .Err(_) => () } }
+            match good {
+                .Some(s) => out.push(s),
+                .None => out.push("'\"$(printf '\\${(c >> 6) & 7}${(c >> 3) & 7}${c & 7}')\"'"),
+            }
+        }
+        i += n
+    }
+    out.push("'")
+}
+
+/// Fills in `{}` (the row under the cursor), `{+}` (every marked row, or that one) and `{q}` (the
+/// query), each quoted for the shell. `\{}` is a literal `{}`.
+pub fn fill_command(cmd: str, p: Picker) -> str {
+    let out: str = ""
+    let text: [u8] = p.text.view_of()
+    let i: u64 = 0
+    while i < cmd.len() {
+        let rest: str = cmd[i..cmd.len()].clone()
+        if rest.starts_with("\\{}") || rest.starts_with("\\{+}") || rest.starts_with("\\{q}") { out.push("{"); i += 2; continue }
+        if rest.starts_with("{}") {
+            if p.cursor < p.rows.len() { let h: fuzzy.ScanHit = p.rows[p.cursor]; push_quoted(mut out, text[h.start..hit_match_end(h)]) } else { out.push("''") }
+            i += 2
+        } else if rest.starts_with("{+}") {
+            let first: bool = true
+            for h in p.chosen() { if !first { out.push(" ") }; first = false; push_quoted(mut out, text[h.start..hit_match_end(h)]) }
+            i += 3
+        } else if rest.starts_with("{q}") {
+            push_quoted(mut out, p.query)
+            i += 3
+        } else {
+            let n: u64 = std.text.scalar_len(cmd.byte(i))
+            out.push(cmd[i..i + n])
+            i += n
+        }
+    }
+    out
+}
+
+// ── what the command printed ────────────────────────────────────────────────────────────────
+
+/// One line of output and the style in force where it starts.
+@derive(Copy)
+priv struct OutLine { priv from: u64, priv to: u64, priv style: terminal.Style }
+
+pub struct Preview {
+    spec: PreviewSpec = PreviewSpec {},
+    hidden: bool = false,
+    text: std.bytes.Bytes = std.bytes.Bytes.new(),
+    lines: Vec<OutLine> = [],
+    /// Where the unfinished last line starts, and the style there.
+    tail: u64 = 0,
+    tail_style: terminal.Style = plain_style(),
+    scroll: u64 = 0,
+    /// A new command started and has printed nothing: the old text stays until it does.
+    waiting: bool = false,
+    running: bool = false,
+}
+
+priv fn plain_style() -> terminal.Style { terminal.Style { fg: terminal.Color.Default, bg: terminal.Color.Default, attr: terminal.ATTR_NONE } }
+
+pub fn Preview.start(move spec: PreviewSpec) -> Preview { let hidden: bool = spec.hidden; Preview { spec, hidden } }
+pub fn Preview.on(v: Preview) -> bool { v.spec.cmd.len() > 0 && !v.hidden }
+
+pub fn Preview.wipe(mut v: Preview) {
+    v.text.clear()
+    v.lines.clear()
+    v.tail = 0
+    v.tail_style = plain_style()
+    v.scroll = 0
+    v.waiting = false
+}
+
+pub fn Preview.feed(mut v: Preview, bytes: [u8]) {
+    if v.waiting { v.wipe() }
+    let at: u64 = v.text.len()
+    v.text.push_bytes(bytes)
+    loop {
+        let end: u64 = std.bytes.find_byte(v.text.view_of(), at, v.text.len(), '\n')
+        if end >= v.text.len() { break }
+        let line: OutLine = OutLine { from: v.tail, to: end, style: v.tail_style }
+        v.tail_style = style_after(v.text.view_of()[line.from..line.to], line.style)
+        v.lines.push(line)
+        v.tail = end + 1
+        at = end + 1
+    }
+}
+
+/// Lines to show, counting an unfinished last one.
+pub fn Preview.count(v: Preview) -> u64 { v.lines.len() + (if v.tail < v.text.len() { 1 } else { 0 }) }
+
+priv fn Preview.line(v: Preview, i: u64) -> OutLine {
+    if i < v.lines.len() { v.lines[i] } else { OutLine { from: v.tail, to: v.text.len(), style: v.tail_style } }
+}
+
+pub fn Preview.scroll_by(mut v: Preview, by: i64) {
+    let last: i64 = v.count().to_i64() - 1
+    let at: i64 = v.scroll.to_i64() + by
+    v.scroll = if at < 0 || last < 0 { 0 } else if at > last { last.to_u64() } else { at.to_u64() }
+}
+
+/// The end of the escape sequence at `b[at]`, and its SGR parameters when it is one.
+priv fn escape_at(b: [u8], at: u64) -> (u64, Option<(u64, u64)>) {
+    let i: u64 = at + 1
+    if i >= b.len { return (b.len, .None) }
+    if b[i] == '[' {
+        i += 1
+        let from: u64 = i
+        while i < b.len && (b[i] < 0x40 || b[i] > 0x7E) { i += 1 }
+        if i >= b.len { return (b.len, .None) }
+        return (i + 1, if b[i] == 'm' { .Some((from, i)) } else { .None })
+    }
+    if b[i] == ']' || b[i] == 'P' || b[i] == '_' || b[i] == '^' {
+        // A string sequence runs to BEL or ESC \.
+        while i < b.len {
+            if b[i] == 7 { return (i + 1, .None) }
+            if b[i] == 0x1B && i + 1 < b.len && b[i + 1] == '\\' { return (i + 2, .None) }
+            i += 1
+        }
+        return (b.len, .None)
+    }
+    // Charset selection takes one more byte.
+    if b[i] == '(' || b[i] == ')' { i += 1 }
+    (std.num.min(i + 1, b.len), .None)
+}
+
+priv fn style_after(b: [u8], s0: terminal.Style) -> terminal.Style {
+    let s: terminal.Style = s0
+    let i: u64 = 0
+    loop {
+        let at: u64 = std.bytes.find_byte(b, i, b.len, 0x1B)
+        if at >= b.len { return s }
+        let (end, sgr) = escape_at(b, at)
+        if sgr is .Some(span) { let (from, to) = span; s = apply_sgr(s, b[from..to]) }
+        i = end
+    }
+}
+
+priv fn attr_set(a: terminal.Attr, bit: terminal.Attr, on: bool) -> terminal.Attr {
+    terminal.Attr { bits: if on { a.bits | bit.bits } else { a.bits & (0xFFFFu16 ^ bit.bits) } }
+}
+
+/// Applies the parameters of one `CSI ... m`.
+pub fn apply_sgr(s0: terminal.Style, b: [u8]) -> terminal.Style {
+    let s: terminal.Style = s0
+    let ps: Vec<u64> = []
+    let n: u64 = 0
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        if c >= '0' && c <= '9' { n = std.num.min(n * 10 + (c - '0').to_u64(), 1000) }
+        else if c == ';' || c == ':' { ps.push(n); n = 0 }
+        else { return s }
+    }
+    ps.push(n)
+    let i: u64 = 0
+    while i < ps.len() {
+        let c: u64 = ps[i]
+        if c == 0 { s = plain_style() }
+        else if c == 1 { s.attr = attr_set(s.attr, terminal.ATTR_BOLD, true) }
+        else if c == 2 { s.attr = attr_set(s.attr, terminal.ATTR_DIM, true) }
+        else if c == 3 { s.attr = attr_set(s.attr, terminal.ATTR_ITALIC, true) }
+        else if c == 4 { s.attr = attr_set(s.attr, terminal.ATTR_UNDERLINE, true) }
+        else if c == 7 { s.attr = attr_set(s.attr, terminal.ATTR_REVERSE, true) }
+        else if c == 9 { s.attr = attr_set(s.attr, terminal.ATTR_STRIKE, true) }
+        else if c == 22 { s.attr = attr_set(attr_set(s.attr, terminal.ATTR_BOLD, false), terminal.ATTR_DIM, false) }
+        else if c == 23 { s.attr = attr_set(s.attr, terminal.ATTR_ITALIC, false) }
+        else if c == 24 { s.attr = attr_set(s.attr, terminal.ATTR_UNDERLINE, false) }
+        else if c == 27 { s.attr = attr_set(s.attr, terminal.ATTR_REVERSE, false) }
+        else if c == 29 { s.attr = attr_set(s.attr, terminal.ATTR_STRIKE, false) }
+        else if c >= 30 && c <= 37 { s.fg = terminal.Color.Ansi { idx: (c - 30).to_u8() } }
+        else if c >= 40 && c <= 47 { s.bg = terminal.Color.Ansi { idx: (c - 40).to_u8() } }
+        else if c >= 90 && c <= 97 { s.fg = terminal.Color.Ansi { idx: (c - 82).to_u8() } }
+        else if c >= 100 && c <= 107 { s.bg = terminal.Color.Ansi { idx: (c - 92).to_u8() } }
+        else if c == 39 { s.fg = terminal.Color.Default }
+        else if c == 49 { s.bg = terminal.Color.Default }
+        else if c == 38 || c == 48 {
+            let ink: Option<terminal.Color> = .None
+            if i + 2 < ps.len() && ps[i + 1] == 5 { ink = .Some(terminal.Color.Palette { idx: std.num.min(ps[i + 2], 255).to_u8() }); i += 2 }
+            else if i + 4 < ps.len() && ps[i + 1] == 2 {
+                ink = .Some(terminal.Color.Rgb { r: std.num.min(ps[i + 2], 255).to_u8(), g: std.num.min(ps[i + 3], 255).to_u8(), b: std.num.min(ps[i + 4], 255).to_u8() })
+                i += 4
+            } else { return s }
+            if ink is .Some(v) { if c == 38 { s.fg = v } else { s.bg = v } }
+        }
+        i += 1
+    }
+    s
+}
+
+// ── drawing ─────────────────────────────────────────────────────────────────────────────────
+
+/// A rectangle of cells.
+@derive(Copy, std.Eq, std.Show)
+pub struct Area { pub x: u64, pub y: u64, pub w: u64, pub h: u64 }
+
+pub struct Split { pub list: Area, pub preview: Option<Area>, pub rule: Option<Area> }
+
+/// Divides a `w` by `h` screen. A pane too small to be useful is left out.
+pub fn split(w: u64, h: u64, v: Preview) -> Split {
+    let all: Split = Split { list: Area { x: 0, y: 0, w, h }, preview: .None, rule: .None }
+    if !v.on() { return all }
+    let wide: bool = v.spec.side is .Right | .Left
+    let whole: u64 = if wide { w } else { h }
+    let want: u64 = match v.spec.size { .Percent(n) => whole * n / 100, .Lines(n) => n, .Full => whole / 2 }
+    // The list keeps a prompt, its counts and one row, or enough columns to read.
+    let keep: u64 = if wide { 12 } else { 3 }
+    if whole < keep + 1 + (if wide { 8 } else { 1 }) || want == 0 { return all }
+    let size: u64 = std.num.min(want, whole - keep - 1)
+    let rest: u64 = whole - size - 1
+    match v.spec.side {
+        .Right => Split { list: Area { x: 0, y: 0, w: rest, h }, rule: .Some(Area { x: rest, y: 0, w: 1, h }), preview: .Some(Area { x: rest + 1, y: 0, w: size, h }) },
+        .Left => Split { preview: .Some(Area { x: 0, y: 0, w: size, h }), rule: .Some(Area { x: size, y: 0, w: 1, h }), list: Area { x: size + 1, y: 0, w: rest, h } },
+        .Up => Split { preview: .Some(Area { x: 0, y: 0, w, h: size }), rule: .Some(Area { x: 0, y: size, w, h: 1 }), list: Area { x: 0, y: size + 1, w, h: rest } },
+        .Down => Split { list: Area { x: 0, y: 0, w, h: rest }, rule: .Some(Area { x: 0, y: rest, w, h: 1 }), preview: .Some(Area { x: 0, y: rest + 1, w, h: size }) },
+    }
+}
+
+/// Draws the visible lines, cut at the edge, and the position when there is more to see.
+pub fn paint_preview(mut g: terminal.Grid, a: Area, v: Preview, faint: terminal.Style) {
+    let n: u64 = v.count()
+    let y: u64 = 0
+    while y < a.h && v.scroll + y < n {
+        let l: OutLine = v.line(v.scroll + y)
+        let b: [u8] = v.text.view_of()[l.from..l.to]
+        paint_styled(mut g, a.x, a.y + y, a.w, b, l.style)
+        y += 1
+    }
+    let mark: str = if v.running && (v.waiting || n == 0) { "…" } else if n > a.h || v.scroll > 0 { "${v.scroll + 1}/$n" } else { "" }
+    let mw: u64 = mark.str_width()
+    if mw > 0 && mw + 2 < a.w { let _ = terminal.put_str(mut g, a.x + a.w - mw, a.y, mark, terminal.Style { fg: faint.fg, bg: faint.bg, attr: terminal.attr_with(faint.attr, terminal.ATTR_REVERSE) }) }
+}
+
+priv fn paint_styled(mut g: terminal.Grid, x0: u64, y: u64, w: u64, line: [u8], s0: terminal.Style) {
+    let b: [u8] = if line.len > 0 && line[line.len - 1] == '\r' { line[0..line.len - 1] } else { line }
+    let s: terminal.Style = s0
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < b.len && col < w {
+        if b[i] == 0x1B {
+            let (end, sgr) = escape_at(b, i)
+            if sgr is .Some(span) { let (from, to) = span; s = apply_sgr(s, b[from..to]) }
+            i = end
+            continue
+        }
+        let end: u64 = std.bytes.find_byte(b, i, b.len, 0x1B)
+        let ps: Pieces = pieces_of(b[i..end], [], col)
+        for p in ps.items {
+            if col + p.cols > w { return }
+            let _ = terminal.put_str(mut g, x0 + col, y, ps.text[p.from..p.to], s)
+            col += p.cols
+        }
+        i = end
+    }
+}
