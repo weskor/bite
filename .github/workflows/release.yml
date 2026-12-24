@@ -29,7 +29,8 @@ jobs:
           persist-credentials: false
       - name: The tag and the program agree on the version
         if: github.ref_type == 'tag'
-        run: grep -qxF "pub const VERSION: str = \"${GITHUB_REF_NAME#v}\"" main.blood
+        run: |
+          grep -qxF "pub const VERSION: str = \"${GITHUB_REF_NAME#v}\"" main.blood
       - name: Install Clang
         if: runner.os == 'Linux'
         run: |
