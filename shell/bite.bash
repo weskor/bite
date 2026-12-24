@@ -1,5 +1,8 @@
 # bite key bindings for bash. In ~/.bashrc:  source /path/to/bite.bash
 #   Ctrl-R  search history     Ctrl-T  insert paths     Alt-C  cd into a directory
+#   p [query]                  go to a project or git worktree
+# BITE_KEYS=0 leaves the three keys alone. BITE_PROJECTS holds the folders your projects are in,
+# separated by colons; default ~/workspace.
 [[ $- == *i* ]] || return 0
 
 __bite_history() {
@@ -40,6 +43,62 @@ __bite_cd() {
   dir=$(__bite_paths d | bite --reverse --height "${BITE_HEIGHT:-40%}") && printf 'builtin cd -- %q' "$dir"
 }
 
+__bite_projects() { # every project and its git worktrees, the latest commit or checkout first
+  local IFS=$' \t\n' root dir line git seen=$'\n' roots
+  local -a found=() marks=()
+  IFS=: read -ra roots <<< "${BITE_PROJECTS:-$HOME/workspace}"
+  while IFS= read -r dir; do
+    [[ -d $dir && $seen != *$'\n'"$dir"$'\n'* ]] || continue
+    seen+=$dir$'\n'
+    git=$dir/.git
+    if [[ -f $git ]]; then
+      IFS= read -r line < "$git"
+      git=${line#gitdir: }
+      [[ $git == /* ]] || git=$dir/$git
+    fi
+    found+=("$dir")
+    if [[ -f $git/logs/HEAD ]]; then marks+=("$git/logs/HEAD"); else marks+=("$dir"); fi
+  done < <(
+    for root in "${roots[@]}"; do
+      [[ -n $root ]] || continue
+      for dir in "${root%/}"/*/; do
+        dir=${dir%/}
+        [[ -d $dir ]] || continue
+        printf '%s\n' "$dir"
+        [[ -d $dir/.git/worktrees ]] || continue
+        command git -C "$dir" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p'
+      done
+    done)
+  (( ${#found[@]} )) || return 0
+  paste <(command stat -L -c %Y -- "${marks[@]}" 2>/dev/null || command stat -L -f %m -- "${marks[@]}") \
+    <(printf '%s\n' "${found[@]}") | sort -s -k1,1nr | cut -f2- |
+    while IFS= read -r dir; do
+      if [[ $dir == "$HOME"/* ]]; then dir="~${dir#"$HOME"}"; fi
+      printf '%s\n' "$dir"
+    done
+}
+
+__bite_project_preview='d={}
+case $d in "~/"*) d=$HOME/${d#"~/"} ;; esac
+cd -- "$d" || exit
+if git rev-parse --git-dir >/dev/null 2>&1; then
+  export GIT_OPTIONAL_LOCKS=0
+  git -c color.status=always status -sb | head -n 12
+  echo
+  git log -n 15 --color=always --format="%C(yellow)%h%C(reset) %s %C(blue)(%cr)%C(reset)"
+else
+  ls
+fi'
+
+p() {
+  local dir
+  dir=$(__bite_projects | bite --reverse --scheme path --height "${BITE_HEIGHT:-60%}" \
+    --prompt 'project> ' --query "$*" --select-1 --preview "$__bite_project_preview") || return
+  if [[ $dir == '~/'* ]]; then dir=$HOME/${dir#'~/'}; fi
+  builtin cd -- "$dir"
+}
+
+[[ ${BITE_KEYS:-1} == 0 ]] && return 0
 bind -m emacs-standard -x '"\C-r": __bite_history'
 bind -m emacs-standard -x '"\C-t": __bite_insert_paths'
 bind -m vi-insert -x '"\C-r": __bite_history'

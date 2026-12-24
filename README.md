@@ -25,6 +25,11 @@ blood build -o bite && install -m 755 bite ~/.local/bin/
 Then, for Ctrl-R history, Ctrl-T paths and Alt-C directories, source `shell/bite.bash` or
 `shell/bite.zsh` from your shell's startup file. The zsh file has not been run yet.
 
+The bash file also has `p`: pick a project or git worktree and go there, with its branch, changes and
+last commits beside the list. `p name` goes straight there when only one matches. It looks in
+`~/workspace`; set `BITE_PROJECTS` to other folders, separated by colons. To get `p` and keep the keys
+you have, use `BITE_KEYS=0 source shell/bite.bash`.
+
 ## Colours
 
 By default everything uses your terminal's own palette, and the current row is a tint of its

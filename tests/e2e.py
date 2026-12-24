@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Drives the built binary in a real terminal (tmux) and checks screen, output and exit code.
-Usage: tests/e2e.py [path/to/bite]"""
+Usage: tests/e2e.py [path/to/bite [test name...]]"""
 import os, re, shlex, subprocess, sys, tempfile, time
 
 BITE = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./bite")
@@ -273,6 +273,28 @@ def limit_prints_the_first_lines_of_the_full_answer():
     eq(direct(TMP, "-f", "zz", "--limit", "3", input=lines)[:2], (1, b""))
     for bad in (["--limit", "0", "-f", "a"], ["--limit", "x", "-f", "a"], ["--limit", "3"], ["--walker-root="]): rc, out, err = direct(TMP, *bad, input=b""); eq((rc, out), (2, b"")); assert bad[0].rstrip("=").encode() in err, err
 
+@test
+def p_goes_to_a_project_or_worktree():
+    home = os.path.join(TMP, "ho me"); work = os.path.join(home, "workspace"); os.makedirs(os.path.join(work, "plain folder"))
+    git = lambda d, *a: subprocess.run(["git", "-C", os.path.join(work, d), "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True)
+    for name in ("alpha", "it's"): os.mkdir(os.path.join(work, name)); git(name, "init", "-q", "-b", "trunk"); git(name, "commit", "-q", "--allow-empty", "-m", "first in " + name)
+    git("alpha", "worktree", "add", "-q", os.path.join(home, "elsewhere", "side")); open(os.path.join(work, "alpha", "changed"), "w").close()
+    os.utime(os.path.join(work, "plain folder"), (1, 1)); os.utime(os.path.join(work, "it's", ".git/logs/HEAD"), (2, 2)); os.utime(os.path.join(work, "alpha/.git/logs/HEAD"), (3, 3))
+    rc = os.path.join(TMP, "rcfile"); bins = os.path.join(TMP, "bin"); os.mkdir(bins); os.symlink(BITE, os.path.join(bins, "bite"))
+    open(rc, "w").write(f"PS1='$ '; HOME={shlex.quote(home)}; PATH={bins}:$PATH; bind -x '\"\\C-t\": echo old key'; BITE_KEYS=0 source {os.path.abspath('shell/bite.bash')}\n")
+    s = Shell(cols=120); s.keys("C-l"); s.text(f"exec bash --noprofile --rcfile {rc}"); s.keys("Enter"); time.sleep(0.5)
+    def go(cmd, *keys):
+        s.text(f"clear; cd /; {cmd}"); s.keys("Enter")
+        for wait, key in keys: until(lambda x: wait in x, wait); s.keys(key)
+        if keys: until(lambda x: "project>" not in x, "the picker to close")  # Escape, then a letter, would be an Alt key
+        s.text("echo \"rc=$? at=$PWD.\""); s.keys("Enter"); return re.search(r"rc=(\d+) at=(/.*)\.", until(lambda x: re.search(r"rc=\d+ at=/", x), "result")).groups()
+    s.text("clear; __bite_projects"); s.keys("Enter"); x = until(lambda x: "plain folder" in x, "list")
+    eq([l for l in x.splitlines() if l.startswith("~/")], ["~/elsewhere/side", "~/workspace/alpha", "~/workspace/it's", "~/workspace/plain folder"])
+    eq(go("p alpha"), ("0", work + "/alpha")); eq(go("p", ("4/4", "alpha"), ("?? changed", "Enter")), ("0", work + "/alpha")); eq(go("p it\\'s"), ("0", work + "/it's")); eq(go("p plain"), ("0", work + "/plain folder"))
+    eq(go("p", ("first in alpha", "Enter")), ("0", home + "/elsewhere/side")); eq(go("p", ("4/4", "Escape")), ("130", "/"))
+    s.text("clear"); s.keys("Enter"); s.keys("C-t"); until(lambda x: "old key" in x, "the key that was there before")
+
+if sys.argv[2:]: tests = [t for t in tests if t.__name__ in sys.argv[2:]]
 try:
     for t in tests:
         try: t(); print("ok  ", t.__name__)
