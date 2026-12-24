@@ -5,7 +5,7 @@ import os, re, shlex, subprocess, sys, tempfile, time
 
 BITE = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./bite")
 SOCK = f"bite-e2e-{os.getpid()}"
-TMP = tempfile.mkdtemp()
+TMP = os.path.realpath(tempfile.mkdtemp())
 fails = 0
 
 def tmux(*a, **k):
@@ -233,10 +233,12 @@ def field_placeholders_are_refused_clearly():
 TREE = os.path.join(TMP, "tree")
 for d in (".git", ".hid", "node_modules", "sub/deep", "sub/node_modules", "empty", "shut"): os.makedirs(os.path.join(TREE, d))
 for f in ("a.txt", ".dot", ".git/x", ".hid/h", "node_modules/n", "sub/deep/b", "sub/node_modules/n", "sp ace", "two\nlines", "shut/x"): open(os.path.join(TREE, f), "w").close()
-open(os.path.join(TREE, ".gitignore"), "w").write("a.txt\n"); open(os.fsencode(TREE) + b"/bad\xff", "w").close()
+open(os.path.join(TREE, ".gitignore"), "w").write("a.txt\n")
+try: open(os.fsencode(TREE) + b"/bad\xff", "w").close(); ODD = [b"bad\xff"]
+except OSError: ODD = []  # macOS takes only UTF-8 names
 for to, at in (("sub", "link"), ("..", "sub/up"), (".", "self"), ("/nonexistent", "broken"), ("a.txt", "flink")): os.symlink(to, os.path.join(TREE, at))
 os.chmod(os.path.join(TREE, "shut"), 0)
-LISTED = sorted([b".dot", b".gitignore", b".hid/h", b"a.txt", b"bad\xff", b"broken", b"flink", b"link/deep/b", b"sp ace", b"sub/deep/b", b"two\nlines"] + ([b"shut/x"] if os.getuid() == 0 else []))
+LISTED = sorted([b".dot", b".gitignore", b".hid/h", b"a.txt", b"broken", b"flink", b"link/deep/b", b"sp ace", b"sub/deep/b", b"two\nlines"] + ODD + ([b"shut/x"] if os.getuid() == 0 else []))
 
 @test
 def without_input_it_lists_the_files_here():
