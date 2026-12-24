@@ -263,7 +263,7 @@ def walker_root_lists_files_without_waiting_for_input():
         eq(under("--walker-root", "sub", ".hid", "a.txt", "+i"), (0, [b".hid/h", b"a.txt", b"sub/deep/b"]))
         eq(under("--walker-root", TREE + "/sub"), (0, [os.fsencode(TREE) + b"/sub/deep/b"])); eq(under("--walker-root", "missing"), (1, []))
     finally: os.close(never); os.close(w)
-    s = Shell(); s.run("echo piped", f"--walker-root {TREE}/sub"); until(lambda x: "1/1" in x and "deep/b" in x, "files, not input"); s.keys("Escape"); s.end()
+    s = Shell(cols=200); s.run("echo piped", f"--walker-root {TREE}/sub"); until(lambda x: "1/1" in x and "deep/b" in x, "files, not input"); s.keys("Escape"); s.end()
 
 @test
 def limit_prints_the_first_lines_of_the_full_answer():

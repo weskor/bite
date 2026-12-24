@@ -30,25 +30,39 @@ git branch --format='%(refname:short)' | bite | xargs git switch  # choose a bra
 
 ## Install
 
-There are no ready-made downloads yet, so you build it yourself. You need Linux or macOS, Clang 16 or
-newer, and [Blood](https://github.com/anomalyco/blood#get-started) **0.0.20**. Other Blood versions may
-not build it. `bite` is developed on Linux x86-64 and has not been tried on macOS.
+Download `bite` for your computer and put it in `~/.local/bin`:
+
+```sh
+name=bite-linux-x86_64   # or bite-linux-arm64, or bite-macos-arm64
+curl -fsSL "https://github.com/weskor/bite/releases/latest/download/$name.tar.gz" | tar -xz
+mkdir -p ~/.local/bin && install -m 755 "$name/bite" ~/.local/bin/
+```
+
+`~/.local/bin` must be in your `PATH`. You need one of:
+
+- **Linux** with glibc 2.34 or newer, such as Ubuntu 22.04, Debian 12 or Fedora 35, on x86-64 or arm64.
+- **macOS 15** or newer, on Apple silicon.
+
+Every [release](https://github.com/weskor/bite/releases) lists checksums in `SHA256SUMS`.
+
+### Build it yourself
+
+This needs Clang 16 or newer and [Blood](https://github.com/anomalyco/blood#get-started) **0.0.20**.
+Other Blood versions may not build it.
 
 ```sh
 git clone https://github.com/weskor/bite && cd bite
 blood pkg fetch
 blood build -o bite
-mkdir -p ~/.local/bin && install -m 755 bite ~/.local/bin/
 ```
-
-`~/.local/bin` must be in your `PATH`.
 
 ## Use it in your shell
 
-For the shell shortcuts, copy the file for your shell and load it from `~/.bashrc` or `~/.zshrc`:
+For the shell shortcuts, copy the file for your shell, from the folder you downloaded, and load it from
+`~/.bashrc` or `~/.zshrc`:
 
 ```sh
-mkdir -p ~/.local/share/bite && cp shell/bite.bash ~/.local/share/bite/
+mkdir -p ~/.local/share/bite && cp "$name/shell/bite.bash" ~/.local/share/bite/
 echo 'source ~/.local/share/bite/bite.bash' >> ~/.bashrc
 ```
 

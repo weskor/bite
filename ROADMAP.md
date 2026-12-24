@@ -18,7 +18,6 @@ change.
 - [ ] Reuse the last result set when a query only grows
 - [ ] Ranking review: where the first result differs from `fzf`, decide who is right
 - [ ] Pass the relevant parts of `fzf`'s own test suite
-- [ ] Try it on macOS and arm64
 - [ ] `p` for zsh; bindings for fish
 
 ## Blood versions

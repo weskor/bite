@@ -32,6 +32,11 @@ you don't build something that doesn't fit.
 
 [AGENTS.md](AGENTS.md) has the rules the code keeps to. They apply to people as well as coding agents.
 
+## Releases
+
+Set the version in `main.blood` and `package.blood`, then push a tag such as `v0.1.0`. GitHub builds
+the downloads, runs the terminal tests on them and publishes them only if every one passes.
+
 ## Security
 
 If a file name or other input can run a command, or send control codes to the terminal, please report
