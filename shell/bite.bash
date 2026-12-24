@@ -91,8 +91,13 @@ else
 fi'
 
 p() {
-  local dir
-  dir=$(__bite_projects | bite --reverse --scheme path --height "${BITE_HEIGHT:-60%}" \
+  local dir list
+  list=$(__bite_projects)
+  if [[ -z $list ]]; then
+    printf 'p: no projects in %s; set BITE_PROJECTS to the folders that hold yours\n' "${BITE_PROJECTS:-$HOME/workspace}" >&2
+    return 1
+  fi
+  dir=$(printf '%s\n' "$list" | bite --reverse --scheme path --height "${BITE_HEIGHT:-60%}" \
     --prompt 'project> ' --query "$*" --select-1 --preview "$__bite_project_preview") || return
   if [[ $dir == '~/'* ]]; then dir=$HOME/${dir#'~/'}; fi
   builtin cd -- "$dir"

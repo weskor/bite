@@ -8,6 +8,14 @@ import os, pty, select, statistics as st, subprocess, sys, time, struct, fcntl, 
 inp, word, tools = sys.argv[1], sys.argv[2], [a.split("=", 1) for a in sys.argv[3:]]
 total = sum(1 for _ in open(inp, "rb")); ROUNDS = 5
 
+class Screen(pyte.Screen):
+    """pyte has no "repeat the last character" (CSI n b), which bite draws with."""
+    last = " "
+    def draw(self, data): self.last = data[-1:] or self.last; super().draw(data)
+    def repeat(self, n=1, **_): super().draw(self.last * (n or 1))
+pyte.ByteStream.csi = {**pyte.ByteStream.csi, "b": "repeat"}
+pyte.ByteStream.events = pyte.ByteStream.events | {"repeat"}
+
 def run(cmd):
     counts = [int(subprocess.run(f"{cmd} --filter {word[:i+1]!r} < {inp} | wc -l", shell=True, capture_output=True, text=True).stdout) for i in range(len(word))]
     load, keys = [], [[] for _ in word]
@@ -17,7 +25,7 @@ def run(cmd):
             os.environ.update(TERM="xterm-256color"); os.environ.pop("FZF_DEFAULT_OPTS", None)
             os.execvp("sh", ["sh", "-c", f"exec {cmd} < {inp} > /dev/null"])
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-        scr = pyte.Screen(80, 24); stream = pyte.ByteStream(scr)
+        scr = Screen(80, 24); stream = pyte.ByteStream(scr)
         def wait(q, n):
             end = time.perf_counter() + 20
             while time.perf_counter() < end:

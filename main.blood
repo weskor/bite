@@ -1,5 +1,6 @@
-/// `bite`: an interactive fuzzy picker for the terminal. Candidates come in on standard input,
-/// or are the files here when it is a terminal; the choice goes out on standard output, and everything between happens on `/dev/tty`.
+/// `bite`: an interactive fuzzy picker for the terminal. Candidates come in on standard input, or
+/// are the files here when it is a terminal; the choice goes out on standard output, and everything
+/// between happens on `/dev/tty`.
 /// Flags, keys and exit codes follow `fzf` wherever both have them: `0` something was chosen,
 /// `1` nothing matched, `2` an error, `130` interrupted.
 namespace bite

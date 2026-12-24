@@ -1,80 +1,142 @@
+<div align="center">
+
 # bite
 
-An interactive fuzzy picker for the terminal, written in [Blood](https://github.com/anomalyco/blood).
-Pipe lines in, type, press Enter, get your choice on standard output. With nothing piped in, it
-offers the files under the current directory.
+**A fast fuzzy picker for the terminal, written in [Blood](https://github.com/anomalyco/blood).**
+
+[![check](https://github.com/weskor/bite/actions/workflows/check.yml/badge.svg)](https://github.com/weskor/bite/actions/workflows/check.yml)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+<img src="docs/screenshot.svg" alt="bite in a terminal: two matching files on the left, a preview of the selected one on the right" width="800">
+
+</div>
+
+Give `bite` a list, type a few letters, press Enter, and it prints what you chose. Without a list, it
+offers the files in the current directory.
 
 ```sh
-git branch --format='%(refname:short)' | bite | xargs git switch
-vim "$(bite --preview 'cat {}')"
+vim "$(bite --preview 'cat {}')"                                # choose a file, with a preview
+git branch --format='%(refname:short)' | bite | xargs git switch  # choose a branch
 ```
 
-Flags, keys, query syntax and exit codes follow `fzf` where both have them. Run `bite --help` for
-the list.
+- **Fast.** A million lines load in about 25 ms, and results keep up with your typing. [Numbers below](#speed).
+- **Familiar.** Flags, keys, query syntax and exit codes follow [`fzf`](https://github.com/junegunn/fzf).
+- **Matches your terminal.** It uses your terminal's own colours, so it changes with your theme.
+- **Careful with odd names.** Your choice is printed byte for byte, and a strange file name cannot send
+  control codes to your terminal.
 
-> Blood is early pre-alpha and so is this. Fine for your own shell; don't depend on it elsewhere.
+> [!WARNING]
+> Blood is early pre-alpha, and so is `bite`. It is fine for your own shell, but don't build on it yet.
 
-## Build
+## Install
 
-Needs Clang 16 or newer and [Blood](https://github.com/anomalyco/blood#get-started) 0.0.20.
+There are no ready-made downloads yet, so you build it yourself. You need Linux or macOS, Clang 16 or
+newer, and [Blood](https://github.com/anomalyco/blood#get-started) **0.0.20**. Other Blood versions may
+not build it. `bite` is developed on Linux x86-64 and has not been tried on macOS.
 
 ```sh
-blood build -o bite && install -m 755 bite ~/.local/bin/
+git clone https://github.com/weskor/bite && cd bite
+blood pkg fetch
+blood build -o bite
+mkdir -p ~/.local/bin && install -m 755 bite ~/.local/bin/
 ```
 
-Then, for Ctrl-R history, Ctrl-T paths and Alt-C directories, source `shell/bite.bash` or
-`shell/bite.zsh` from your shell's startup file. The zsh file has not been run yet.
+`~/.local/bin` must be in your `PATH`.
 
-The bash file also has `p`: pick a project or git worktree and go there, with its branch, changes and
-last commits beside the list. `p name` goes straight there when only one matches. It looks in
-`~/workspace`; set `BITE_PROJECTS` to other folders, separated by colons. To get `p` and keep the keys
-you have, use `BITE_KEYS=0 source shell/bite.bash`.
+## Use it in your shell
 
-## Colours
+For the shell shortcuts, copy the file for your shell and load it from `~/.bashrc` or `~/.zshrc`:
 
-By default everything uses your terminal's own palette, and the current row is a tint of its
-background, so `bite` changes with your theme. Override parts with `--color`, using `fzf`'s names:
-`--color 'hl:#ff8800,pointer:blue'`. `NO_COLOR` or `--color bw` turns colours off.
+```sh
+mkdir -p ~/.local/share/bite && cp shell/bite.bash ~/.local/share/bite/
+echo 'source ~/.local/share/bite/bite.bash' >> ~/.bashrc
+```
+
+| Type | To | bash | zsh |
+|---|---|---|---|
+| Ctrl-R | search your history | yes | yes |
+| Ctrl-T | insert file names | yes | yes |
+| Alt-C | go to a directory | yes | yes |
+| `p` | go to a project or git worktree | yes | no |
+
+`p` shows each project's branch, changes and last commits beside the list. `p name` goes straight there
+when only one matches. It looks in `~/workspace`; for other folders, set
+`BITE_PROJECTS=~/code:~/work`.
+
+To get `p` but keep the shortcuts you have, load the file with `BITE_KEYS=0 source ...`.
+
+## Search
+
+| Type | To find lines that |
+|---|---|
+| `src json` | match both words, in any order |
+| `'exact` | contain exactly this |
+| `^start` and `end$` | start or end with this |
+| `!not` | do not contain this |
+| `a \| b` | match either |
+
+| Press | To |
+|---|---|
+| Enter / Esc | choose / leave |
+| Up, Down, Ctrl-K, Ctrl-J | move |
+| Tab, Shift-Tab | mark several, with `--multi` |
+| Ctrl-R | switch between best match first and the original order |
+| Shift-Up, Shift-Down | scroll the preview |
+| Ctrl-/ | show or hide the preview |
+
+`bite --help` lists every option. Colours can be changed with `fzf`'s names, as in
+`--color 'hl:#ff8800,pointer:blue'`; `NO_COLOR` or `--color bw` turns them off.
+
+### In scripts
+
+`--filter` searches without opening anything, and `--limit` keeps only the best results:
+
+```sh
+bite --walker-root . --filter 'main test' --limit 5
+```
+
+The exit code is 0 when something was chosen, 1 when nothing matched, 2 for an error and 130 when you
+leave without choosing.
 
 ## Speed
 
-Median time from a keypress to settled results, typing `config` over 1,000,000 paths (79 MB), 2-core
-2.8 GHz Xeon VM, `fzf` 0.76.0:
+Time from pressing a key until the results settle, typing `config` over 1,000,000 paths (71 MB).
+Median of 5, on a Ryzen 7 9800X3D with Linux, against `fzf` 0.75.0:
 
-| | c | o | n | f | i | g |
-|---|---|---|---|---|---|---|
-| fzf | 159 ms | 322 ms | 300 ms | 217 ms | 135 ms | 78 ms |
-| bite | 58 ms | 70 ms | 83 ms | 50 ms | 38 ms | 30 ms |
+| | load | c | o | n | f | i | g |
+|---|---|---|---|---|---|---|---|
+| fzf | 937 ms | 11 ms | 29 ms | 25 ms | 10 ms | 13 ms | 15 ms |
+| bite | 23 ms | 10 ms | 7 ms | 8 ms | 4 ms | 4 ms | 4 ms |
 
-One-shot `--filter` runs are 4 to 5 times faster at about half the memory. Reproduce with
-`bench/keys.py`. The matching engine behind these numbers is Blood's own (`apps/bfzf`).
+With `--filter`, three queries over the same paths took 27 to 36 ms, against 92 to 244 ms for `fzf`.
+
+To measure it yourself (needs `pip install pyte`):
+
+```sh
+bench/paths.py > paths.txt
+bench/keys.py paths.txt config fzf=fzf bite=./bite
+```
+
+The matching engine behind these numbers is Blood's own, from its `bfzf` example.
 
 ## Different from fzf
 
-- Accents count: `cafe` does not find `café` yet.
-- Ranking differs: on 200 random queries both found the same lines every time and agreed on the
-  first result 150 times.
-- `--color` ignores theme parts `bite` does not draw, such as `gutter`, and has no text attributes.
-- `--preview` fills in `{}`, `{+}` and `{q}`; fields such as `{1}` are refused for now. The pane
-  shows colours but not images, and does not wrap. Ctrl-/ hides it without any `--bind`.
-- With nothing piped in it lists what `fzf` lists by default: hidden files too, links followed,
-  `.git` and `node_modules` left out. `FZF_DEFAULT_COMMAND`, `--walker` and `--walker-skip` are not
-  read.
-- `--walker-root DIR` lists files even when standard input is not a terminal, where `fzf` would read
-  standard input. In a script, say `bite --walker-root . -f QUERY`.
-- `--limit N` is an addition: `--filter` prints only the best N.
-- Not there yet: `--bind`, `--nth`, `--ansi`.
+- **Not there yet:** `--bind`, `--nth`, `--ansi`, and fields such as `{1}` in `--preview`.
+- **Order:** both find the same lines, but may rank them differently. On 200 random queries over 20,000
+  paths, the first result was the same 103 times.
+- **Accents count:** `cafe` does not find `café`.
+- **Preview:** shows colours, but no images, and does not wrap long lines.
+- **Listing files:** the same files as `fzf` by default, but `FZF_DEFAULT_COMMAND`, `--walker` and
+  `--walker-skip` are not read. `--walker-root` lists files even when input is piped in.
+- **`--color`** ignores the parts `bite` does not draw, and has no bold or underline.
+- **`--limit`** is an addition.
 
-## Design
+## Contributing
 
-| File | Holds |
-|---|---|
-| `main.blood` | flags, `--filter`, exit codes |
-| `run.blood` | the loop: keyboard and input together, scoring in short turns |
-| `files.blood` | listing files when nothing is piped in |
-| `picker.blood` | the state and what keys do; no terminal, so tests drive it directly |
-| `view.blood` | drawing; candidate text is treated as hostile |
-| `preview.blood` | filling in the command, layout, coloured output |
-| `engine.blood` | the matcher, vendored from Blood |
+Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to run the
+checks and how the code is laid out, and [ROADMAP.md](ROADMAP.md) lists what is planned.
 
-`./check.sh` runs everything. MIT licensed; see `THIRD_PARTY_NOTICES.md`.
+## License
+
+[MIT](LICENSE). `bite` includes code from Blood, also MIT; see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

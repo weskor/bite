@@ -292,6 +292,7 @@ def p_goes_to_a_project_or_worktree():
     eq([l for l in x.splitlines() if l.startswith("~/")], ["~/elsewhere/side", "~/workspace/alpha", "~/workspace/it's", "~/workspace/plain folder"])
     eq(go("p alpha"), ("0", work + "/alpha")); eq(go("p", ("4/4", "alpha"), ("?? changed", "Enter")), ("0", work + "/alpha")); eq(go("p it\\'s"), ("0", work + "/it's")); eq(go("p plain"), ("0", work + "/plain folder"))
     eq(go("p", ("first in alpha", "Enter")), ("0", home + "/elsewhere/side")); eq(go("p", ("4/4", "Escape")), ("130", "/"))
+    s.text("clear; BITE_PROJECTS=/nowhere p"); s.keys("Enter"); until(lambda x: "no projects in /nowhere" in x, "the reason")
     s.text("clear"); s.keys("Enter"); s.keys("C-t"); until(lambda x: "old key" in x, "the key that was there before")
 
 if sys.argv[2:]: tests = [t for t in tests if t.__name__ in sys.argv[2:]]
